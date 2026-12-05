@@ -26,6 +26,7 @@
       "enum": [
         "connected",
         "partial",
+        "no_design",
         "unavailable",
         "disconnected",
         "timeout",
@@ -68,6 +69,12 @@
         }
       }
     },
+    "selection_status": {
+      "enum": [
+        "known",
+        "unavailable"
+      ]
+    },
     "selection": {
       "type": "array",
       "maxItems": 16,
@@ -84,6 +91,7 @@
               "instance",
               "net",
               "pin",
+              "shape",
               "other"
             ]
           },
@@ -106,6 +114,22 @@
       "pattern": "^[a-z0-9_]{1,64}$"
     }
   },
+  "dependentRequired": {
+    "selection": [
+      "selection_status",
+      "selection_truncated"
+    ],
+    "selection_truncated": [
+      "selection",
+      "selection_status"
+    ],
+    "selection_status": [
+      "active_design"
+    ],
+    "modified": [
+      "active_design"
+    ]
+  },
   "allOf": [
     {
       "if": {
@@ -119,10 +143,97 @@
         "required": [
           "session_id",
           "workspace",
-          "active_design",
+          "active_design"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "selection_status"
+        ],
+        "properties": {
+          "selection_status": {
+            "const": "known"
+          }
+        }
+      },
+      "then": {
+        "required": [
           "selection",
           "selection_truncated"
         ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "selection_status"
+        ],
+        "properties": {
+          "selection_status": {
+            "const": "unavailable"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "selection"
+              ]
+            },
+            {
+              "required": [
+                "selection_truncated"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "no_design"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "session_id"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "active_design"
+              ]
+            },
+            {
+              "required": [
+                "selection"
+              ]
+            },
+            {
+              "required": [
+                "selection_status"
+              ]
+            },
+            {
+              "required": [
+                "selection_truncated"
+              ]
+            },
+            {
+              "required": [
+                "modified"
+              ]
+            }
+          ]
+        }
       }
     },
     {
@@ -157,6 +268,11 @@
             {
               "required": [
                 "workspace"
+              ]
+            },
+            {
+              "required": [
+                "selection_status"
               ]
             },
             {

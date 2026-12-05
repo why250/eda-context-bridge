@@ -1,19 +1,21 @@
 # Agent instructions
 
-Read README.md, docs/architecture.md and docs/roadmap.md before implementing. The next task is docs/tasks/M0-ads-live-context-probe.md.
+Read README.md, docs/product-vision.md, docs/architecture.md and docs/roadmap.md before implementing. The next task is docs/tasks/M0-ads-live-context-probe.md.
 
 ## Non-negotiable boundaries
 
 - Desktop DSH; remote ADS 2027 GUI over SSH. Connect to the engineer's existing GUI session, not an unrelated headless process.
+- Design-first: the active schematic or layout is the active document. No selection or manual design attachment is required for ordinary design-level questions. Selection is optional, never the identity of the active design.
+- For a design question, use native tools to read the actual view contents as needed. Identifying a library/cell/view alone is not circuit understanding. Never infer topology from the name or claim live unsaved content when only saved data was read.
 - Reuse the official ADS MCP for execution and documentation. Reuse existing SSH aliases and environment configuration; integrate with ai-eda-lab where supported, without assuming DSH support or modifying its source.
 - Never invent ADS Python API names, MCP tools, transport ports, DSH hooks or capability results. Inspect actual installed tools, versions and local documentation first; cite evidence in the task report.
 - Read-only first. Never create, close, save, edit or switch the user's real designs during M0. Use a disposable user-approved test workspace for any future write experiment.
-- Context capture is deterministic, not an LLM reasoning task. Keep automatic injection small (target <= 500 tokens), once per user turn. Preserve a turn's referent even if the engineer changes selection later; revalidate before any mutation.
-- Distinguish empty selection, unavailable capability, disconnection and timeout. Never inject cached context as current. Do not cross-bind sessions or silently choose among multiple targets.
+- Context capture is deterministic, not an LLM reasoning task. Keep automatic injection small (target <= 500 tokens), once per user turn. Preserve the captured design and optional selection even if focus changes later; revalidate before any mutation.
+- Distinguish no active design, known empty selection, unknown selection, unavailable capability, disconnection and timeout. Never inject cached context as current. Do not cross-bind sessions or silently choose among multiple targets.
 - Keep credentials, actual host aliases, paths, PDK/model content, real snapshots and logs private. Do not commit proprietary material or send it to an external model without authorization. Use synthetic fixtures.
 - Use project/session-scoped settings; no global client configuration mutation without approval.
 - Do not build a new AI client, EDA MCP server, SSH manager, design workflow engine, or RAG system for M0.
-- Prefer a minimal verified vertical slice over abstractions. Work on a branch, submit a draft PR, document commands and results, and distinguish mock tests from real GUI acceptance.
+- Prefer a minimal verified vertical slice over abstractions. Schematic first; layout is a product target and separate capability gate. Work on a branch, submit a draft PR, document commands and results, and distinguish mock tests from real GUI acceptance.
 
 ## Completion reporting
 

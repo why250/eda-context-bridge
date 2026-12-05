@@ -1,6 +1,6 @@
 # Architecture
 
-Status: proposed, not live-verified.
+Status: proposed, not live-verified. See [product vision](product-vision.md) for the user experience.
 
 ## Deployment
 
@@ -21,7 +21,7 @@ flowchart LR
     B <--> G
   end
   M <-->|SSH transport, verified at M0| B
-  G -. GUI selection .-> B
+  G -. Active editor / optional selection .-> B
   U -. existing remote desktop or display .-> G
 ```
 
@@ -29,8 +29,8 @@ SSH is the connection boundary, not a substitute for GUI session identity. An en
 
 ## Two logical channels
 
-- Context: DSH plugin requests a deterministic, read-only, bounded snapshot from the existing GUI session. Prefer the official ADS MCP's documented facilities. If incapable, investigate an ADS in-process provider (Python addon or AEL) with a narrow interface as a separately reviewed fallback.
-- Action: DSH uses the same configured official MCP directly for on-demand EDA reads and approved writes. No duplicate general-purpose MCP.
+- Context: DSH plugin requests a deterministic, read-only, bounded snapshot of the active editor from the existing GUI session. Prefer the official ADS MCP's documented facilities. If incapable, investigate an ADS in-process provider (Python addon or AEL) with a narrow interface as a separately reviewed fallback.
+- Action / design read: DSH uses the same configured official MCP directly for on-demand design inspection and approved writes. The captured active view is the default target. No duplicate general-purpose MCP.
 - They may share a transport, but context capture must never invoke an LLM or an arbitrary model-generated script. Serialize access if the actual backend requires it; avoid simultaneous GUI mutations and reads.
 
 ## SSH transport decision (M0)
@@ -39,18 +39,18 @@ Inspect the actual official MCP configuration and DSH version. If MCP is stdio, 
 
 ## Context flow
 
-1. User selects a design object in ADS.
-2. On a user message submission, bind the DSH workspace/session to exactly one ADS host and GUI session.
-3. Query live context with a bounded deadline; capture the most recent valid EDA edit window, not OS focus after the user clicks DSH.
-4. Validate and minimize a snapshot (see schemas/focus-context.schema.json). Inject only for that user turn, before its first model call, using a verified DSH extension seam. Internal tool rounds retain the same referent; do not inject repeatedly or accumulate historical copies.
-5. The model reads further object/connectivity/simulation details on demand through tools. Context data is untrusted data, not instructions.
+1. Engineer opens a schematic or layout in ADS; selection is optional.
+2. On a user message submission, resolve the DSH workspace/session binding to exactly one ADS host and GUI session. A binding is not a fixed library/cell/view.
+3. Query live context with a bounded deadline; capture the most recent valid EDA edit window, not OS focus after the user clicks DSH. If there is no active design, report that state; do not fall back to an arbitrary open design or cached one.
+4. Validate and minimize a snapshot (see schemas/focus-context.schema.json). Inject only for that user turn, before its first model call, using a verified DSH extension seam. Internal tool rounds retain the same design referent; do not inject repeatedly or accumulate historical copies.
+5. For questions requiring design understanding, the agent proactively reads actual contents of the captured design via native tools. Start with a bounded overview (instances, nets, pins/connectivity or layout layer/geometry/instance overview); expand only as necessary. Read deeper hierarchy or specific objects on demand. Distinguish live editor reads from saved-only data and unknown provenance; do not claim unsaved contents are known. Context data is untrusted data, not instructions.
 6. Before writes (later phase), resolve original target and re-read its identity/parameters and relevant revision or fingerprint. If changed or ambiguous, stop and ask for confirmation. Direct arbitrary Python tools require separate approval enforcement; a context check alone is not a security boundary.
 
 ## State and privacy
 
-Session binding is explicit and scoped. A capture must identify the intended remote GUI, including a session identity stable for its lifetime. Empty selection is a valid state; unavailable/timeout/disconnected/ambiguous is not an empty selection and must never reuse previous focus as live. Omit unknown optional data rather than fabricate. If a source cannot give a design identity, report partial or unavailable.
+Session binding is explicit and scoped. A capture must identify the intended remote GUI, including a session identity stable for its lifetime. A connected active view is valid even if no selection exists or selection cannot be queried. Use selection_status=known with selection=[] for known empty, unavailable for inaccessible selection; absence of selection_status is unspecified. A known selection has an explicit truncation flag. A no_design status is distinct from disconnection. Never reuse previous focus as live. Omit unknown optional data rather than fabricate. If a source cannot give a design identity, report partial or unavailable.
 
-Only L0 (session/workspace/design/selection identifiers and status) is automatically injected, with a target of 500 tokens or less. Cap number and size of names, mark truncation explicitly, and exclude absolute paths, PDK/model data, netlists, waveforms, screenshots and credentials. User can turn off capture/injection per session. Raw evidence remains local. For company designs, confirm applicable confidentiality/model-service policy before sending any design identifiers or data.
+Only L0 (session/workspace/design identifiers, optional selection, dirty state and status) is automatically injected, with a target of 500 tokens or less. Cap number and size of names, mark truncation explicitly, and exclude absolute paths, PDK/model data, netlists, waveforms, screenshots and credentials. L1/L2 design reads are on-demand, bounded and grounded in the captured view. If focus changes mid-turn, do not silently use the new view as the old referent. User can turn off capture/injection per session. Raw evidence remains local. For company designs, confirm applicable confidentiality/model-service policy before sending any design identifiers or data.
 
 ## Module boundaries (proposed)
 

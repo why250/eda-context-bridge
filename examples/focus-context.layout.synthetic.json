@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "eda": "ads",
+  "captured_at": "2026-01-01T00:00:00Z",
+  "status": "connected",
+  "session_id": "synthetic-session",
+  "workspace": "Example_wrk",
+  "active_design": {
+    "library": "Example_lib",
+    "cell": "OTA",
+    "view": "layout"
+  },
+  "selection_status": "unavailable"
+}
