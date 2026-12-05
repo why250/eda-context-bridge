@@ -7,18 +7,10 @@
   "workspace": "Example_wrk",
   "active_design": {
     "library": "Example_lib",
-    "cell": "LPF",
+    "cell": "OTA",
     "view": "schematic"
   },
-  "selection": [
-    {
-      "type": "instance",
-      "name": "L1"
-    },
-    {
-      "type": "instance",
-      "name": "L2"
-    }
-  ],
+  "selection_status": "known",
+  "selection": [],
   "selection_truncated": false
 }
