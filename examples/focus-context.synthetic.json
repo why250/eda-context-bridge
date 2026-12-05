@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "eda": "ads",
+  "captured_at": "2026-01-01T00:00:00Z",
+  "status": "connected",
+  "session_id": "synthetic-session",
+  "workspace": "Example_wrk",
+  "active_design": {
+    "library": "Example_lib",
+    "cell": "LPF",
+    "view": "schematic"
+  },
+  "selection": [
+    {
+      "type": "instance",
+      "name": "L1"
+    },
+    {
+      "type": "instance",
+      "name": "L2"
+    }
+  ],
+  "selection_truncated": false
+}
