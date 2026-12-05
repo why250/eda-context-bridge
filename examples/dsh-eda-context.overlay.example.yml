@@ -1,0 +1,15 @@
+# Project-local DSH overlay template for `dsh-eda-context`.
+# Copy to `.local/eda-context.overlay.yml` (gitignored) and substitute:
+#   - `<REPO_ROOT>`: absolute path to this `eda-context-bridge` checkout
+#   - `<ADS_PID>`: running ADS 2027 GUI PID from `list_sessions`
+#   - `<ADS_SERVER>`: server key in `<workspace>/.mcp.json`
+#
+# Launch example (isolated or project session):
+#   dsh web --patch .local/eda-context.overlay.yml
+- insert:
+    - id: eda-context
+      name: '<REPO_ROOT>/src/dsh-eda-context/index.mjs'
+      config:
+        serverName: '<ADS_SERVER>'
+        sessionId: '<ADS_PID>'
+        timeoutMs: 5000

@@ -1,9 +1,16 @@
 {
   "name": "eda-context-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Active-design context core and official ADS 2027 MCP provider for DeepSeek Harness",
+  "description": "Active-design context core, official ADS 2027 MCP provider, and DeepSeek Harness plugin",
   "type": "module",
+  "main": "./src/dsh-eda-context/index.mjs",
+  "exports": {
+    ".": "./src/dsh-eda-context/index.mjs",
+    "./context-core": "./src/context-core/index.mjs",
+    "./provider-ads": "./src/provider-ads/index.mjs",
+    "./dsh-eda-context": "./src/dsh-eda-context/index.mjs"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
