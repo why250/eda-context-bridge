@@ -1,14 +1,15 @@
-// DSH plugin (`dsh-eda-context`) — Milestone M2:
+// DSH plugin (`dsh-eda-context`) — Milestones M2 & M3:
 // - Per-user-turn (`step === 1`) live L0 active-design capture from the bound
 //   remote ADS 2027 GUI session, published via `ctx.systemPrompt.context()`.
 // - Preserves the captured turn referent across internal tool steps (`step >= 2`)
 //   even if ADS GUI focus changes while the model is thinking.
+// - Per-session enable/disable toggle persisted in project-private `.local/`
+//   plus same-origin `/eda-context/api/*` routes backing the M3 DSH Web compact
+//   active-design indicator & sidebar panel (`client.js`) with zero session
+//   crossover and zero stale context.
 // - Registers narrow read-only schematic tools (`ads_context_status`,
-//   `ads_read_active_schematic`, `ads_read_schematic`) for circuit inspection
-//   and on-demand child/related cell traversal without whole-workspace indexing
-//   or changing the active editor.
-// - Enforces read-only safety on `tools/pre-execute` by blocking direct model
-//   calls to `mcp__*__execute_python`, `start_local_session`, or shell `ads-mcp`.
+//   `ads_read_active_schematic`, `ads_read_schematic`) and enforces read-only
+//   safety on `tools/pre-execute`.
 
 import {
   createErrorSnapshot,
@@ -18,25 +19,35 @@ import { AdsContextProvider } from '../provider-ads/index.mjs'
 import {
   ProjectMcpClientPool,
   createDshToolsMcpCaller,
+  readSessionToggleMap,
   resolveProjectBindingConfig,
   resolveWorkspacePath,
+  writeSessionToggle,
 } from './mcp-bridge.mjs'
 import { registerReadOnlyGate } from './safety-gate.mjs'
 import { defineReadTool } from './tool-helper.mjs'
+import { registerWebRoutes } from './web-routes.mjs'
 
 export const name = 'dsh-eda-context'
-// Declare only base services present across both `web` and `headless` profiles;
-// optional `workspaceRegistry` is read via `ctx.get?.('workspaceRegistry')` or
-// `ctx.workspaceRegistry` when present.
+// Base services shared across both `headless` and `web` profiles; optional
+// `workspaceRegistry` and `webServer` are queried via `ctx.get(...)` so Cordis's
+// service proxy never throws in `headless` embeds.
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active design is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit" to active_design without asking the user for library/cell/view names or component selection. Before explaining, diagnosing, or proposing changes to a schematic, call ads_read_active_schematic to inspect actual instances, parameters, and net connectivity; never infer circuit topology from a cell name alone, and state whether provenance is live_editor or saved_or_open_db. To follow a referenced child or sibling cell in the bound workspace on demand, call ads_read_schematic with its library and cell without indexing the whole workspace; reading another cell does not change the active design. This session is strictly read-only (M2): direct execute_python mutations are blocked by the pre-execute safety gate.'
+  'EDA Context Bridge rules: the user\'s current ADS active design is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit" to active_design without asking the user for library/cell/view names or component selection. Before explaining, diagnosing, or proposing changes to a schematic, call ads_read_active_schematic to inspect actual instances, parameters, and net connectivity; never infer circuit topology from a cell name alone, and state whether provenance is live_editor or saved_or_open_db. To follow a referenced child or sibling cell in the bound workspace on demand, call ads_read_schematic with its library and cell without indexing the whole workspace; reading another cell does not change the active design. This session is strictly read-only (M2-M4): direct execute_python mutations are blocked by the pre-execute safety gate.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
 function sessionKeyFromAgent(agent) {
   return typeof agent?.id === 'string' && agent.id.trim() ? agent.id.trim() : DEFAULT_SESSION_KEY
+}
+
+function optionalService(ctx, serviceName) {
+  if (typeof ctx?.get === 'function') {
+    return ctx.get(serviceName)
+  }
+  return ctx?.[serviceName]
 }
 
 export function createEdaContextController(ctx, pluginConfig = {}) {
@@ -45,16 +56,37 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   const sessionStates = new Map()
   let activePromptSessionKey = DEFAULT_SESSION_KEY
 
+  function workspaceForSession(sessionKey) {
+    const wsReg = optionalService(ctx, 'workspaceRegistry')
+    return resolveWorkspacePath(
+      { workspaceRegistry: wsReg },
+      sessionKey === DEFAULT_SESSION_KEY ? null : sessionKey,
+      pluginConfig.workspaceRoot ?? null
+    )
+  }
+
   function getOrInitSessionState(sessionKey) {
     let state = sessionStates.get(sessionKey)
     if (!state) {
+      let initialEnabled = pluginConfig.enabled !== undefined ? Boolean(pluginConfig.enabled) : true
+      if (pluginConfig.persistSessionToggles !== false && sessionKey !== DEFAULT_SESSION_KEY) {
+        try {
+          const wsPath = workspaceForSession(sessionKey)
+          const saved = readSessionToggleMap(wsPath)[sessionKey]
+          if (typeof saved?.enabled === 'boolean') {
+            initialEnabled = saved.enabled
+          }
+        } catch {}
+      }
       state = {
-        enabled: pluginConfig.enabled !== undefined ? Boolean(pluginConfig.enabled) : true,
+        enabled: initialEnabled,
         turn: 0,
         turnSnapshot: null,
         contextText: '',
         provider: null,
         providerKey: null,
+        boundServer: null,
+        boundSessionId: null,
       }
       sessionStates.set(sessionKey, state)
     }
@@ -62,32 +94,36 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   }
 
   function resolveProviderForSession(sessionKey) {
-    const wsReg = ctx?.workspaceRegistry ?? ctx?.get?.('workspaceRegistry')
-    const wsPath = resolveWorkspacePath(
-      { workspaceRegistry: wsReg },
-      sessionKey === DEFAULT_SESSION_KEY ? null : sessionKey,
-      pluginConfig.workspaceRoot ?? null
-    )
+    const wsPath = workspaceForSession(sessionKey)
     const cfg = resolveProjectBindingConfig(wsPath, pluginConfig)
     if (!cfg.ok) {
       return { ok: false, reasonCode: cfg.reasonCode }
     }
+
+    const state = getOrInitSessionState(sessionKey)
+    state.boundServer = cfg.binding.serverName
+    state.boundSessionId = cfg.binding.sessionId
+
     if (!cfg.enabled) {
       return { ok: true, disabledByConfig: true }
     }
 
-    const state = getOrInitSessionState(sessionKey)
     const serverName = cfg.binding.serverName
     const useDshHost = Boolean(ctx?.tools?.get?.(`mcp__${serverName}__list_sessions`))
     const modeTag = useDshHost ? 'dsh-host' : `stdio:${cfg.mcpConfigPath}`
     const cacheKey = `${modeTag}::${JSON.stringify(cfg.binding)}::${cfg.timeoutMs}`
 
     if (!state.provider || state.providerKey !== cacheKey) {
-      const mcpCaller = pluginConfig.mcpCaller
-        ? pluginConfig.mcpCaller
-        : useDshHost
-          ? createDshToolsMcpCaller(ctx, serverName, internalCallIds)
-          : stdioPool.getOrCreate(cfg.mcpConfigPath, serverName)
+      let mcpCaller
+      try {
+        mcpCaller = pluginConfig.mcpCaller
+          ? pluginConfig.mcpCaller
+          : useDshHost
+            ? createDshToolsMcpCaller(ctx, serverName, internalCallIds)
+            : stdioPool.getOrCreate(cfg.mcpConfigPath, serverName)
+      } catch {
+        return { ok: false, reasonCode: 'ads_mcp_not_configured' }
+      }
 
       state.provider = new AdsContextProvider({
         mcpCaller,
@@ -100,10 +136,11 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     return { ok: true, disabledByConfig: false, provider: state.provider }
   }
 
-  async function captureForTurn({ sessionKey, turn, signal }) {
-    activePromptSessionKey = sessionKey
+  async function captureIntoSessionState(sessionKey, { turn, signal } = {}) {
     const state = getOrInitSessionState(sessionKey)
-    state.turn = turn
+    if (typeof turn === 'number') {
+      state.turn = turn
+    }
 
     if (!state.enabled) {
       state.turnSnapshot = null
@@ -129,9 +166,25 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     }
 
     const snap = await resolved.provider.captureFocusSnapshot({ signal })
+    // Re-check `state.enabled` in case the user toggled capture off mid-flight!
+    if (!state.enabled) {
+      state.turnSnapshot = null
+      state.contextText = ''
+      return null
+    }
     state.turnSnapshot = snap
     state.contextText = formatSnapshotForContext(snap)
     return snap
+  }
+
+  async function captureForTurn({ sessionKey, turn, signal }) {
+    activePromptSessionKey = sessionKey
+    return captureIntoSessionState(sessionKey, { turn, signal })
+  }
+
+  async function refreshSessionSnapshot(sessionKey, { signal } = {}) {
+    const key = sessionKey || DEFAULT_SESSION_KEY
+    return captureIntoSessionState(key, { signal })
   }
 
   function setSessionEnabled(sessionKey, enabled) {
@@ -142,17 +195,43 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       state.turnSnapshot = null
       state.contextText = ''
     }
+    if (pluginConfig.persistSessionToggles !== false && key !== DEFAULT_SESSION_KEY) {
+      try {
+        const wsPath = workspaceForSession(key)
+        writeSessionToggle(wsPath, key, state.enabled)
+      } catch {}
+    }
     return state.enabled
   }
 
   function getSessionState(sessionKey = DEFAULT_SESSION_KEY) {
-    const s = sessionStates.get(sessionKey)
-    if (!s) return { enabled: true, turn: 0, turnSnapshot: null, contextText: '' }
+    const s = getOrInitSessionState(sessionKey)
     return {
       enabled: s.enabled,
       turn: s.turn,
       turnSnapshot: s.turnSnapshot,
       contextText: s.contextText,
+    }
+  }
+
+  function getIndicatorState(sessionKey = DEFAULT_SESSION_KEY) {
+    const s = getOrInitSessionState(sessionKey)
+    if (s.boundServer === null) {
+      const wsPath = workspaceForSession(sessionKey)
+      const cfg = resolveProjectBindingConfig(wsPath, pluginConfig)
+      if (cfg.ok) {
+        s.boundServer = cfg.binding.serverName
+        s.boundSessionId = cfg.binding.sessionId
+      }
+    }
+    return {
+      sessionId: sessionKey,
+      enabled: s.enabled,
+      turn: s.turn,
+      boundServer: s.boundServer,
+      boundSessionId: s.boundSessionId,
+      snapshot: s.enabled ? s.turnSnapshot : null,
+      contextText: s.enabled ? s.contextText : '',
     }
   }
 
@@ -316,8 +395,10 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   return {
     internalCallIds,
     captureForTurn,
+    refreshSessionSnapshot,
     setSessionEnabled,
     getSessionState,
+    getIndicatorState,
     setActivePromptSession,
     getCurrentContextText,
     buildTools,
@@ -392,6 +473,20 @@ export function apply(ctx, config = {}) {
       }
     }
   }, 'eda-context read-only tools')
+
+  if (typeof ctx?.inject === 'function') {
+    ctx.inject(['webServer'], (inner) => {
+      if (typeof inner?.effect === 'function') {
+        inner.effect(() => registerWebRoutes(inner, controller), 'eda-context web indicator routes')
+      } else {
+        registerWebRoutes(inner, controller)
+      }
+    })
+  } else {
+    registerEffect(() => {
+      return registerWebRoutes(ctx, controller)
+    }, 'eda-context web indicator routes')
+  }
 
   registerEffect(() => {
     return () => {
