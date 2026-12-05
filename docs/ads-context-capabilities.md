@@ -1,26 +1,24 @@
 # ADS / DSH capability ledger
 
-Initial status: all live checks NOT RUN. Update only from observed evidence.
+Updated: 2026-12-05 from live remote ADS 2027 GUI probes ([M0 ADS report](reports/M0-ads-live-context.md)) and isolated DSH 0.2.3-alpha.3 probes ([M0 DSH report](reports/M0-dsh-seam.md)).
 
 | Capability | Status | Evidence / verified API |
 |---|---|---|
-| Desktop-to-server SSH and official MCP connection | NOT RUN | |
-| Attach to engineer's existing ADS GUI process | NOT RUN | |
-| Active workspace | NOT RUN | |
-| Active schematic editor / design identity without selection | NOT RUN | |
-| Switch between distinct active schematic designs | NOT RUN | |
-| No active design detection | NOT RUN | |
-| Bounded schematic instance / parameter / terminal / connectivity reads | NOT RUN | |
-| Live unsaved vs saved-only content visibility | NOT RUN | |
-| Active layout identity without selection | NOT RUN | |
-| Bounded layout layer / shape / geometry / instance / net reads | NOT RUN | |
-| Optional selected instances, including multiple and none | NOT RUN | |
-| Retain last valid editor context after switching to DSH | NOT RUN | |
-| GUI session identity and disconnect handling | NOT RUN | |
-| DSH programmatic use of configured MCP | NOT RUN | |
-| DSH per-user-turn ephemeral injection | NOT RUN | |
-| Native read of related cell/view without changing active editor | NOT RUN | |
-| DSH approval hook / enforceable tool dispatch boundary (later M5) | NOT RUN | |
-| Approved ADS mutation, rejection and stale-state checks (later M5) | NOT RUN | |
-
-Use [M0](tasks/M0-ads-live-context-probe.md) to gather evidence. Distinguish documented, observed, unsupported and blocked. Public documentation or mocked results alone do not establish a live capability. Record whether reads see live unsaved content, saved content only, or unknown provenance.
+| Desktop-to-server SSH and official MCP connection | **VERIFIED (live)** | `ssh -T -o BatchMode=yes -o ConnectTimeout=12 <SSH_HOST_ALIAS> <ADS_INSTALL_DIR>/bin/ads-mcp` (`ads-mcp` 0.7.0, clean stdio JSON-RPC) |
+| Attach to engineer's existing ADS GUI process | **VERIFIED (live)** | `list_sessions` (`~/hpeesof/de/sessions`, loopback RPyC `exposed=false`) + `connect_session(pid)` -> `mode="remote"`, `de.is_pde_app() == True`, ADS `650` (`Jul 29 2026`), Python `3.14.6` |
+| Active workspace | **VERIFIED (live)** | `de.workspace_is_open()` + `de.active_workspace().path.name` (plus MCP `workspace_summary`) |
+| Active schematic editor / design identity without selection | **VERIFIED (live)** | `keysight.ads.de.app.current_window()` (`WindowType.SCHEMATIC_WINDOW == 1`), `app.is_design_window(win)`, `app.get_design_in_uu_from_window(win)` -> `lib_name`, `cell_name`, `view_name` (`A2` PASS; note `app.active_window()` in troubleshooting docs does not exist) |
+| Switch between distinct active schematic designs | **VERIFIED (live)** | With 2 schematics open simultaneously, `app.current_window()` returned the focused second schematic `[1]`, not `[0]` (`A4` PASS) |
+| No active design detection | **VERIFIED (live)** | When only `MAIN_WINDOW (0)` is open and `find_windows_by_type(SCHEMATIC/LAYOUT/SYMBOL)` are empty -> deterministic `status="no_design"` (`A6` PASS both pre-open and post-close) |
+| Bounded schematic instance / parameter / terminal / connectivity reads | **VERIFIED (live)** | `dsn.instances`, `inst.parameters`, `inst.vars` (`VAR` blocks), `inst.inst_terms` (**must** check `it.is_numbered` before `it.term_name`), `dsn.nets`, `dsn.terms` (`A3`/`A4` PASS) |
+| Live unsaved vs saved-only content visibility | **VERIFIED (live)** | **Live unsaved editor memory** when read via `get_design_in_uu_from_window(win)`: unsaved resistor + nets were immediately visible and `bool(ael.call.db_design_is_modified(dsn)) == True`; reverted when closed without saving (`A7` PASS) |
+| Active layout identity without selection | **VERIFIED (live)** | With 2 schematics open in background, `app.current_window()` identified focused `WindowType.LAYOUT_WINDOW (2)`, `dsn.is_layout == True` (`L1` PASS) |
+| Bounded layout layer / shape / geometry / instance / net reads | **VERIFIED (live)** | `dsn.unit_name`, `dsn.bbox`, `dsn.get_layers()` + `dsn.library.tech.find_layer(int(lid.layer)).name`, bounded `dsn.shapes` iteration (`L2` PASS) |
+| Optional selected instances, including multiple and none | **VERIFIED (live)** | `list(dsn.selected_objects)` returns `[]` when empty and mixed `ApolloObject`s (`ScalarInst`, wire `Line` with `name=None` & `net.name`) on box-select (`O1` PASS) |
+| Retain last valid editor context after switching to DSH | **VERIFIED (live, OS focus) / BOUNDED LIMIT (intra-ADS Main Window)** | Switching OS focus from remote desktop to desktop chat preserves `app.current_window()` on the design window (`A5` PASS). Clicking ADS's own `MAIN_WINDOW` while multiple designs remain open returns `MAIN_WINDOW (0)` -> stateless capture reports explicit `status="unavailable", reason_code="non_design_window_focused"` |
+| GUI session identity and disconnect handling | **VERIFIED (live)** | `session_id` = GUI PID; `disconnect_session()` -> `mode="idle"` and `execute_python` fails explicitly (`"No active session..."`); invalid PID -> `"Session '<id>' not found"`; SSH `ConnectTimeout` exits `255` (`A8` PASS) |
+| DSH programmatic use of configured MCP | **DOCUMENTED (source inspected)** | `ctx.tools.execute` invokes registered `mcp__<server>__<tool>` tools (`@deepseek-ai/dsh` `0.2.3-alpha.3`, [M0 DSH report](reports/M0-dsh-seam.md)); live end-to-end plugin -> `ads-mcp` wiring belongs to M1/M2 |
+| DSH per-user-turn ephemeral injection | **VERIFIED (isolated DSH)** | `agent/pre-step` (`step === 1`) capture + `ctx.systemPrompt.context()` injects once on turn 1, skips unchanged repeats, and frames changed snapshots as superseding earlier ones; append-only frozen request retains superseded snapshots until compaction (`D1`/`D2` PASS in [M0 DSH report](reports/M0-dsh-seam.md)) |
+| Native read of related cell/view without changing active editor | **VERIFIED (live)** | `db.open_design((lib, cell, view), db.DesignMode.READ_ONLY)` reads another cell in the workspace without opening a GUI window or changing `app.current_window()` (`H1` PASS; reads live memory if open, saved DB if closed) |
+| DSH approval hook / enforceable tool dispatch boundary (later M5) | **GAP IDENTIFIED (M0)** | `ads-mcp` 0.7.0 routes both active-design reads and mutations through a single `execute_python` tool. Keep raw `execute_python` gated/unexposed to the LLM; provide narrow read-only plugin tools in M1–M4 and verify `tools/pre-execute` approval enforcement before enabling mutations in M5 |
+| Approved ADS mutation, rejection and stale-state checks (later M5) | NOT RUN (scheduled M5) | Remains disabled until M5 |

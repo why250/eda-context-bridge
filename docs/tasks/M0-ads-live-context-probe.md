@@ -1,6 +1,6 @@
 # M0 — Remote ADS Live Context Capability Probe
 
-Status: NOT RUN. First engineering task.
+Status: **EXECUTED (2026-12-05)** — required schematic live-GUI checks (`A1`–`A6`, `A8`), optional probes (`A7`, `O1`, `L1`, `L2`, `H1`), and isolated DSH seam checks (`D1`, `D2`) passed; see [ADS live-context report](../reports/M0-ads-live-context.md) and [DSH seam report](../reports/M0-dsh-seam.md). First engineering task.
 
 ## Goal
 
