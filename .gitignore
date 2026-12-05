@@ -15,3 +15,5 @@ __pycache__/
 dist/
 coverage/
 *.log
+/.local/
+/.mcp.json

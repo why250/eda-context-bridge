@@ -1,0 +1,5 @@
+# Sentinel-only overlay. Replace <PROBE_DIR> with the absolute directory holding
+# eda-context-probe.mjs; it must resolve @deepseek-ai/dsh-llm from the dsh install.
+- insert:
+    - id: eda-context-probe
+      name: '<PROBE_DIR>/eda-context-probe.mjs'
