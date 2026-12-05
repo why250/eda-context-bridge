@@ -1,6 +1,6 @@
 # M2 report: DSH plugin `dsh-eda-context` (capture on user submit)
 
-Status: **PARTIAL — plugin implemented; plugin + provider verified against the live remote ADS 2027 GUI through a DSH-shaped test harness; NOT yet loaded inside a running DSH with a real model.** Date: 2026-12-05.
+Status: **VERIFIED IN REAL DSH ENGINE (`0.2.1-rc.5` headless & web, loopback `/v1/messages` + live remote ADS 2027 GUI) — see follow-up [M2/M3 real-DSH & context-panel report](M3-context-panel-and-real-dsh.md).** Original harness report date: 2026-12-05.
 
 Redactions: `<ADS_SERVER>`, `<PID>`, `<DISPOSABLE_LIB>`, `<CELL_A>`, `<CELL_B>`, `<EMPTY_CELL>`.
 

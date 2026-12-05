@@ -1,13 +1,13 @@
 # Roadmap
 
-Status: M0 and M1 verified (2026-12-05); M2–M5 planned. [Product vision](product-vision.md) defines target UX.
+Status: M0, M1, M2 (engine + live ADS via loopback LLM), and M3 verified (2026-12-05); M4–M5 planned. [Product vision](product-vision.md) defines target UX.
 
 | Milestone | Deliverable | Exit gate |
 |---|---|---|
 | M0 | [ADS live-context capability probe](tasks/M0-ads-live-context-probe.md) (**DONE**: [ADS report](reports/M0-ads-live-context.md), [DSH report](reports/M0-dsh-seam.md)) | Existing GUI identity, active schematic without selection, design switch, and bounded actual schematic-content reads proved with official MCP; DSH injection seam verified separately. Probe layout and selection independently; record blockers. |
 | M1 | Minimal ADS provider and context core (**DONE**: [M1 report](reports/M1-ads-provider-context-core.md)) | Real remote active-design snapshot plus synthetic tests for no design, unknown/empty selection, timeout, ambiguous binding and disconnect |
-| M2 | DSH plugin, capture on user submit (**PARTIAL**: [M2 report](reports/M2-dsh-plugin.md) — plugin verified against live ADS via harness; real DSH + model run pending) | With no selection, ask "Explain this circuit"; agent identifies the active schematic and reads actual connectivity/parameters as needed, then switch designs and repeat without rebinding. Follow a referenced child cell on demand without whole-workspace indexing or changing the active context. |
-| M3 | Context panel, per-session enable toggle | Compact current-view indicator matches injected snapshot, no session crossover or stale context |
+| M2 | DSH plugin, capture on user submit (**DONE**: [M2 report](reports/M2-dsh-plugin.md), [real-DSH verification](reports/M3-context-panel-and-real-dsh.md); cloud LLM qualitative run left user-triggered for privacy) | With no selection, ask "Explain this circuit"; agent identifies the active schematic and reads actual connectivity/parameters as needed, then switch designs and repeat without rebinding. Follow a referenced child cell on demand without whole-workspace indexing or changing the active context. |
+| M3 | Context panel, per-session enable toggle (**DONE**: [M3 report](reports/M3-context-panel-and-real-dsh.md)) | Compact current-view indicator matches injected snapshot, no session crossover or stale context |
 | M4 | Layout context and inspection | Open/switch to layout without selection, identify actual active layout and read bounded native layout data; explicitly gated by capability evidence |
 | M5 | Approved action round trip | On disposable design only, verified enforcement for every enabled mutation route, preview exact target/change, explicit approval, revalidate and modify through official MCP, read back GUI result; rejection/stale-state/bypass tests pass. See [editing contract](approved-editing.md). |
 

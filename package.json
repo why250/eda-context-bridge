@@ -1,15 +1,30 @@
 {
   "name": "eda-context-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Active-design context core, official ADS 2027 MCP provider, and DeepSeek Harness plugin",
+  "description": "Active-design context core, official ADS 2027 MCP provider, and DeepSeek Harness plugin with M3 context panel",
   "type": "module",
   "main": "./src/dsh-eda-context/index.mjs",
   "exports": {
     ".": "./src/dsh-eda-context/index.mjs",
+    "./client": "./src/dsh-eda-context/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
     "./context-core": "./src/context-core/index.mjs",
     "./provider-ads": "./src/provider-ads/index.mjs",
     "./dsh-eda-context": "./src/dsh-eda-context/index.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-locale"
+      ],
+      "platform": "web"
+    }
   },
   "engines": {
     "node": ">=22.0.0"

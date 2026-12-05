@@ -1,0 +1,4 @@
+# Bundle patch for `eda-context-bridge` when installed as a DSH package.
+- insert:
+    - id: eda-context
+      name: eda-context-bridge

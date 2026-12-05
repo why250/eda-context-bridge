@@ -1,22 +1,19 @@
-// Dual-mode MCP caller & project-scoped binding loader for `dsh-eda-context`.
+// Dual-mode MCP caller, project-scoped binding loader, and per-session toggle
+// persistence for `dsh-eda-context`.
 //
-// Mode 1 (DSH MCP Host): If `mcp__<server>__list_sessions` is registered on
-// `ctx.tools`, invokes tools through `ctx.tools.execute` with a tracked private
-// callId so `safety-gate.mjs` permits internal read-only queries while blocking
-// direct model calls to `mcp__<server>__execute_python`.
-//
-// Mode 2 (Project `.mcp.json` stdio fallback): If DSH's profile has not mounted
-// an MCP host for `<server>`, loads `<workspacePath>/.mcp.json` and uses M1's
-// `StdioMcpClient`, closing the child transport cleanly on plugin disposal.
+// Verified against both Desktop DSH `0.2.1-rc.5` (single-call `ctx.tools.execute`
+// requiring `{ callId, name, arguments: object, signal }`) and `@deepseek-ai/dsh`
+// `0.2.3-alpha.3` (batch `{ calls: [{ type, id, name, arguments: string }], signal }`).
 
 import crypto from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 
 import { createSessionBinding } from '../context-core/index.mjs'
 import { StdioMcpClient, loadMcpServerConfig } from '../provider-ads/index.mjs'
 
 export const DEFAULT_BINDING_REL_PATH = '.local/eda-context-binding.json'
+export const DEFAULT_SESSIONS_REL_PATH = '.local/eda-context-sessions.json'
 
 /**
  * Resolve the workspace directory for a DSH session (`agent.id`), falling back
@@ -35,6 +32,33 @@ export function resolveWorkspacePath(ctx, sessionId, configuredWorkspaceRoot = n
     }
   }
   return resolve(process.cwd())
+}
+
+export function readSessionToggleMap(workspacePath) {
+  const filePath = join(workspacePath, DEFAULT_SESSIONS_REL_PATH)
+  if (!existsSync(filePath)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    const sessions = parsed?.sessions
+    if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) return {}
+    const out = {}
+    for (const [k, v] of Object.entries(sessions)) {
+      if (typeof v?.enabled === 'boolean') {
+        out[k] = { enabled: v.enabled }
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function writeSessionToggle(workspacePath, sessionId, enabled) {
+  const filePath = join(workspacePath, DEFAULT_SESSIONS_REL_PATH)
+  const current = readSessionToggleMap(workspacePath)
+  current[sessionId] = { enabled: Boolean(enabled) }
+  mkdirSync(dirname(filePath), { recursive: true })
+  writeFileSync(filePath, JSON.stringify({ sessions: current }, null, 2) + '\n', 'utf8')
 }
 
 /**
@@ -103,11 +127,33 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
   }
 }
 
+function normalizeDshToolEntry(entry, fullName) {
+  if (!entry) {
+    throw new Error(`Empty result from ${fullName}`)
+  }
+  if (entry.isError && entry.error?.message) {
+    throw new Error(`DSH tool ${fullName} failed: ${entry.error.message}`)
+  }
+  if (entry.value && typeof entry.value === 'object') {
+    return { structuredContent: entry.value, isError: Boolean(entry.isError) }
+  }
+  if (typeof entry.value === 'string') {
+    return { content: [{ type: 'text', text: entry.value }], isError: Boolean(entry.isError) }
+  }
+  if (Array.isArray(entry.content)) {
+    return { content: entry.content, isError: Boolean(entry.isError) }
+  }
+  throw new Error(`Unrecognized DSH tool result from ${fullName}`)
+}
+
 /**
  * Create an `mcpCaller` targeting DSH's `ctx.tools` registry when `mcp__<server>__*`
- * tools are mounted, tagging internal calls so `safety-gate.mjs` permits them.
+ * tools are mounted, supporting both DSH 0.2.1 single-call and 0.2.2+/0.2.3 batch
+ * `ctx.tools.execute` contracts and tagging internal `callId`s for `safety-gate.mjs`.
  */
 export function createDshToolsMcpCaller(ctx, serverName, internalCallIds) {
+  let detectedContract = null // 'batch' | 'single'
+
   return {
     async callTool(toolName, args = {}, { signal } = {}) {
       const fullName = `mcp__${serverName}__${toolName}`
@@ -115,34 +161,40 @@ export function createDshToolsMcpCaller(ctx, serverName, internalCallIds) {
       if (!def) {
         throw new Error(`DSH tool ${fullName} is not registered`)
       }
+      const effectiveSignal = signal ?? new AbortController().signal
       const callId = `edactx-internal-${crypto.randomUUID()}`
       internalCallIds.add(callId)
       try {
-        const batch = await ctx.tools.execute({
-          calls: [
-            {
-              type: 'tool-call',
-              id: callId,
-              name: fullName,
-              arguments: JSON.stringify(args ?? {}),
-            },
-          ],
-          signal,
+        if (detectedContract !== 'single') {
+          try {
+            const batchRes = await ctx.tools.execute({
+              calls: [
+                {
+                  type: 'tool-call',
+                  id: callId,
+                  name: fullName,
+                  arguments: JSON.stringify(args ?? {}),
+                },
+              ],
+              signal: effectiveSignal,
+            })
+            if (batchRes && Array.isArray(batchRes.results)) {
+              detectedContract = 'batch'
+              return normalizeDshToolEntry(batchRes.results[0]?.result, fullName)
+            }
+          } catch {
+            // Single-call DSH hosts (e.g. 0.2.1-rc.5) throw or reject batch envelopes.
+          }
+          detectedContract = 'single'
+        }
+
+        const singleRes = await ctx.tools.execute({
+          callId,
+          name: fullName,
+          arguments: args ?? {},
+          signal: effectiveSignal,
         })
-        const entry = batch?.results?.[0]?.result
-        if (!entry) {
-          throw new Error(`Empty batch result from ${fullName}`)
-        }
-        if (entry.value && typeof entry.value === 'object') {
-          return { structuredContent: entry.value, isError: Boolean(entry.isError) }
-        }
-        if (typeof entry.value === 'string') {
-          return { content: [{ type: 'text', text: entry.value }], isError: Boolean(entry.isError) }
-        }
-        if (Array.isArray(entry.content)) {
-          return { content: entry.content, isError: Boolean(entry.isError) }
-        }
-        throw new Error(`Unrecognized DSH tool result from ${fullName}`)
+        return normalizeDshToolEntry(singleRes, fullName)
       } finally {
         internalCallIds.delete(callId)
       }
