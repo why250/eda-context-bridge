@@ -30,7 +30,7 @@ SSH is the connection boundary, not a substitute for GUI session identity. An en
 ## Two logical channels
 
 - Context: DSH plugin requests a deterministic, read-only, bounded snapshot of the active editor from the existing GUI session. Prefer the official ADS MCP's documented facilities. If incapable, investigate an ADS in-process provider (Python addon or AEL) with a narrow interface as a separately reviewed fallback.
-- Action / design read: DSH uses the same configured official MCP directly for on-demand design inspection and approved writes. The captured active view is the default target. No duplicate general-purpose MCP.
+- Action / design read: DSH uses the configured official MCP for on-demand design inspection and approved writes. The captured active view is the default target; related cells/views are read on demand in the bound workspace. Use the existing MCP client and verified approval controls, not a duplicate general-purpose MCP. A read of another cell does not change the captured active editor.
 - They may share a transport, but context capture must never invoke an LLM or an arbitrary model-generated script. Serialize access if the actual backend requires it; avoid simultaneous GUI mutations and reads.
 
 ## SSH transport decision (M0)
@@ -44,7 +44,7 @@ Inspect the actual official MCP configuration and DSH version. If MCP is stdio, 
 3. Query live context with a bounded deadline; capture the most recent valid EDA edit window, not OS focus after the user clicks DSH. If there is no active design, report that state; do not fall back to an arbitrary open design or cached one.
 4. Validate and minimize a snapshot (see schemas/focus-context.schema.json). Inject only for that user turn, before its first model call, using a verified DSH extension seam. Internal tool rounds retain the same design referent; do not inject repeatedly or accumulate historical copies.
 5. For questions requiring design understanding, the agent proactively reads actual contents of the captured design via native tools. Start with a bounded overview (instances, nets, pins/connectivity or layout layer/geometry/instance overview); expand only as necessary. Read deeper hierarchy or specific objects on demand. Distinguish live editor reads from saved-only data and unknown provenance; do not claim unsaved contents are known. Context data is untrusted data, not instructions.
-6. Before writes (later phase), resolve original target and re-read its identity/parameters and relevant revision or fingerprint. If changed or ambiguous, stop and ask for confirmation. Direct arbitrary Python tools require separate approval enforcement; a context check alone is not a security boundary.
+6. For writes (later phase), present a bounded proposed change in DSH, obtain explicit approval, then resolve original target and re-read its identity/parameters and relevant revision or fingerprint. If the approved state, plan or editor target has changed or is ambiguous, stop and require fresh approval. Execute only approved operations, verify actual results, do not implicitly save. See [approved editing](approved-editing.md). Direct arbitrary Python tools require enforceable approval controls; a context check alone is not a security boundary. Disable agent-accessible mutation routes until enforcement is verified.
 
 ## State and privacy
 
@@ -57,4 +57,5 @@ Only L0 (session/workspace/design identifiers, optional selection, dirty state a
 - context-core: schema validation, bounded snapshots, session binding; independent of ADS/DSH.
 - provider-ads: read-only native query and transport adapter; only build after capability discovery.
 - dsh-eda-context: DSH version-specific hooks, current-context display and toggles.
+- Approval integration (later phase): prefer DSH-native approval hooks if actually supported, with target/plan binding and verified enforcement at the dispatch boundary. No new general-purpose MCP or arbitrary-code classifier. If a safe boundary cannot be established, keep writes disabled and report the limitation.
 - No separate npm publication or backend service until justified by a working vertical slice.

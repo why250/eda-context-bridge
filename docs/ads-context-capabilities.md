@@ -19,5 +19,8 @@ Initial status: all live checks NOT RUN. Update only from observed evidence.
 | GUI session identity and disconnect handling | NOT RUN | |
 | DSH programmatic use of configured MCP | NOT RUN | |
 | DSH per-user-turn ephemeral injection | NOT RUN | |
+| Native read of related cell/view without changing active editor | NOT RUN | |
+| DSH approval hook / enforceable tool dispatch boundary (later M5) | NOT RUN | |
+| Approved ADS mutation, rejection and stale-state checks (later M5) | NOT RUN | |
 
 Use [M0](tasks/M0-ads-live-context-probe.md) to gather evidence. Distinguish documented, observed, unsupported and blocked. Public documentation or mocked results alone do not establish a live capability. Record whether reads see live unsaved content, saved content only, or unknown provenance.

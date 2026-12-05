@@ -6,10 +6,10 @@ All milestones are planned; none are claimed complete. [Product vision](product-
 |---|---|---|
 | M0 | [ADS live-context capability probe](tasks/M0-ads-live-context-probe.md) | Existing GUI identity, active schematic without selection, design switch, and bounded actual schematic-content reads proved with official MCP; DSH injection seam verified separately. Probe layout and selection independently; record blockers. |
 | M1 | Minimal ADS provider and context core | Real remote active-design snapshot plus synthetic tests for no design, unknown/empty selection, timeout, ambiguous binding and disconnect |
-| M2 | DSH plugin, capture on user submit | With no selection, ask "Explain this circuit"; agent identifies the active schematic and reads actual connectivity/parameters as needed, then switch designs and repeat without rebinding. |
+| M2 | DSH plugin, capture on user submit | With no selection, ask "Explain this circuit"; agent identifies the active schematic and reads actual connectivity/parameters as needed, then switch designs and repeat without rebinding. Follow a referenced child cell on demand without whole-workspace indexing or changing the active context. |
 | M3 | Context panel, per-session enable toggle | Compact current-view indicator matches injected snapshot, no session crossover or stale context |
 | M4 | Layout context and inspection | Open/switch to layout without selection, identify actual active layout and read bounded native layout data; explicitly gated by capability evidence |
-| M5 | Approved action round trip | On disposable design only, preview exact target, confirm, revalidate and modify through official MCP, read back GUI result |
+| M5 | Approved action round trip | On disposable design only, verified enforcement for every enabled mutation route, preview exact target/change, explicit approval, revalidate and modify through official MCP, read back GUI result; rejection/stale-state/bypass tests pass. See [editing contract](approved-editing.md). |
 
 Optional selected-object context can be added with M1/M2 if supported, but is not a prerequisite for design-level awareness. M0 is intentionally read-only. If active-editor identity or design-content access is inaccessible, document evidence and review a narrow in-process ADS provider before implementing one. Layout support is not claimed by schematic acceptance. DDS focus, continuous polling, Virtuoso, topology libraries and autonomous design orchestration are future work.
 
@@ -22,3 +22,5 @@ Optional selected-object context can be added with M1/M2 if supported, but is no
 - Target <= 500 tokens for routine L0 context; record measured size in installed client where possible. Rich content is read on demand.
 - Fail explicitly on disconnect, timeout, wrong GUI session, no active design or ambiguous target; never use stale focus as current.
 - Clearly distinguish live unsaved data from saved-only data; no unintended changes to real workspace or global client configuration.
+- DSH and ADS stay independent windows. No manual context attachment or whole-workspace indexing required.
+- No agent-initiated design mutation before explicit plan approval; fail closed if the enforcement boundary is not verified. Approval must not be mistaken for successful execution. Saving is separate.

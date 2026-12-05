@@ -16,7 +16,8 @@ Use the user's configured SSH alias and actual GUI host, supplied locally; do no
 2. **Inspect native documentation.** Use actual ADS MCP documentation/search facilities and installed version-specific Python help. Identify supported read-only APIs for workspace, active editor/design, schematic instances, parameters, terminals, nets and connectivity; inspect optional selection and layout APIs separately. Determine whether each reads the live editor or saved database. Do not guess symbol names. Record sources, exact API names and execution mode.
 3. **Probe the actual GUI.** Engineer manually opens and switches designs without selecting anything; agent executes the smallest documented read-only query. Read bounded circuit content for each design and compare with a known fixture. If permitted, have engineer make an unsaved change in the disposable design and verify whether native reads see it; no programmatic writes. Probe optional selections and layout as available. Do not save, edit, switch windows or change selection programmatically. If a query returns a default/first design rather than active design, fail the case.
 4. **DSH seam.** Read installed DSH plugin docs/source for the pinned version. Identify how an extension can use the configured MCP and inject ephemeral context before the first model call of a user turn. Prove with synthetic sentinels (no proprietary data), including one injection per turn and no accumulation across turns. Do not assume pre-step or prompt hooks have the desired semantics. Record API signatures and actual observed messages.
-5. **Report and decide.** Save a sanitized capability table and minimal verified query script only if permitted. Keep raw output local. If active editor or content is inaccessible through the official MCP, explain exactly what fails; propose the smallest in-process fallback and stop at that decision.
+5. **Related view probe (optional).** Inspect documented read-only methods to resolve a referenced child cell from a parent schematic without changing the active editor. Record supported scope/provenance. Note any documented DSH tool approval mechanism and gaps for M5; do not execute mutations or claim approval enforcement from documentation alone.
+6. **Report and decide.** Save a sanitized capability table and minimal verified query script only if permitted. Keep raw output local. If active editor or content is inaccessible through the official MCP, explain exactly what fails; propose the smallest in-process fallback and stop at that decision.
 
 ## Live test matrix
 
@@ -34,6 +35,7 @@ Use the user's configured SSH alias and actual GUI host, supplied locally; do no
 | O1 | Select one / multiple / no objects | Correct optional selection, or explicit unavailable | Probe |
 | L1 | Open layout without selection | Actual active layout identity, not schematic | Layout probe |
 | L2 | Inspect layout | Determine native bounded layer, geometry, instance/net reads | Layout probe |
+| H1 | Read a referenced child cell of a disposable schematic | Bounded child contents, original active editor remains unchanged | Probe |
 | D1 | Two user turns with synthetic active-view markers | One correct current marker per turn, no stale or duplicated marker | Required |
 | D2 | Internal tool round and disabled injection | No repeated injection; disabled means none | Required |
 

@@ -5,8 +5,11 @@ Read README.md, docs/product-vision.md, docs/architecture.md and docs/roadmap.md
 ## Non-negotiable boundaries
 
 - Desktop DSH; remote ADS 2027 GUI over SSH. Connect to the engineer's existing GUI session, not an unrelated headless process.
+- Keep DSH and ADS as independent windows. Extend DSH through its native plugin mechanism; do not embed a chat UI in ADS or replace its editor.
 - Design-first: the active schematic or layout is the active document. No selection or manual design attachment is required for ordinary design-level questions. Selection is optional, never the identity of the active design.
 - For a design question, use native tools to read the actual view contents as needed. Identifying a library/cell/view alone is not circuit understanding. Never infer topology from the name or claim live unsaved content when only saved data was read.
+- Inspect related cells/views within the bound workspace on demand; do not index or read the whole workspace by default, or silently cross into another workspace.
+- Read-only questions and permitted native reads do not require edit approval. Any agent-initiated design mutation requires explicit approval of a bounded plan before execution, then target/state revalidation and read-back. Saving and destructive actions require explicit scope; cancellation, changed targets or changed plans invalidate approval. Read [approved editing](docs/approved-editing.md). Do not rely on a system prompt as a write gate: unrestricted Python/shell/MCP paths must not bypass it. If enforcement is unverified, keep the project read-only.
 - Reuse the official ADS MCP for execution and documentation. Reuse existing SSH aliases and environment configuration; integrate with ai-eda-lab where supported, without assuming DSH support or modifying its source.
 - Never invent ADS Python API names, MCP tools, transport ports, DSH hooks or capability results. Inspect actual installed tools, versions and local documentation first; cite evidence in the task report.
 - Read-only first. Never create, close, save, edit or switch the user's real designs during M0. Use a disposable user-approved test workspace for any future write experiment.

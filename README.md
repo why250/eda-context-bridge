@@ -4,13 +4,21 @@
 
 Bring a VS Code / Cursor-like AI collaboration experience to existing EDA software. Engineers keep working in the native schematic or layout editor; a separate AI agent automatically understands which design they are working on, can inspect its actual contents on demand, and can use native EDA tools to assist with it.
 
+## Confirmed product decisions
+
+- **Two independent windows:** DSH Web is the AI conversation client; ADS remains the native engineering editor accessed through the engineer's existing remote GUI/display. No embedded ADS chat window or replacement EDA editor.
+- **Active design first:** the current schematic/layout is the default document. The agent may inspect related cells and views in the bound workspace when the task requires them, without pre-indexing the whole workspace or asking for manual context attachments.
+- **Read and propose, then approve and edit:** routine permitted reads need no per-object confirmation. An explicit engineer approval of the proposed changes is required before the agent modifies ADS; after approval, the agent performs the edits directly through the official MCP and verifies them in the existing design. No implicit save.
+
+See [approved editing](docs/approved-editing.md) for the target interaction and enforcement contract.
+
 ## Intended experience
 
 1. Open a schematic in ADS. No component selection, manual attachment, copied netlist or typed library/cell name is required.
 2. Ask DSH: "Explain this circuit", "Check the bias network", or "How can we improve its bandwidth?"
 3. The agent automatically receives the active design identity, then reads the actual circuit structure and relevant parameters through the official ADS MCP as needed. It distinguishes observed facts from inferred circuit function.
 4. Switch to another schematic or layout and ask the next question. The context follows the active editor. Selecting a component, net or shape is an optional way to narrow attention, not a prerequisite.
-5. For approved changes, the agent uses native EDA operations on the intended design, checks the target again and verifies the result in the existing GUI.
+5. Ask the agent to modify the design. Review its proposed changes in DSH, approve them, and watch the agent apply the edits directly in ADS. The agent checks the target before editing and reads back the actual result; saving remains a separate action.
 
 This is the **target experience**, not a claim of implemented or tested features. See [Product vision](docs/product-vision.md) for concrete scenarios and acceptance.
 
