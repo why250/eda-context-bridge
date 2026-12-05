@@ -4,6 +4,7 @@ export {
   extractPrefixedJson,
   buildL0FocusPythonQuery,
   buildBoundedSchematicReadQuery,
+  buildBoundedLayoutReadQuery,
 } from './queries.mjs'
 export {
   McpTransportError,

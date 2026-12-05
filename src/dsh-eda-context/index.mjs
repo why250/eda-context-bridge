@@ -35,7 +35,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active design is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit" to active_design without asking the user for library/cell/view names or component selection. Before explaining, diagnosing, or proposing changes to a schematic, call ads_read_active_schematic to inspect actual instances, parameters, and net connectivity; never infer circuit topology from a cell name alone, and state whether provenance is live_editor or saved_or_open_db. To follow a referenced child or sibling cell in the bound workspace on demand, call ads_read_schematic with its library and cell without indexing the whole workspace; reading another cell does not change the active design. This session is strictly read-only (M2-M4): direct execute_python mutations are blocked by the pre-execute safety gate.'
+  'EDA Context Bridge rules: the user\'s current ADS active design (schematic or layout) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit" or "this layout" to active_design without asking the user for library/cell/view names or object selection. Match your inspection tool to the captured view: call ads_read_active_schematic for schematics, or ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts); never infer topology or physical structure from a cell name alone, state whether provenance is live_editor or saved_or_open_db, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To inspect a referenced child or sibling cell in the bound workspace on demand, call ads_read_schematic or ads_read_layout without indexing the whole workspace; reading another cell does not change the active design. This session is strictly read-only (M2-M4): direct execute_python mutations are blocked by the pre-execute safety gate.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -385,7 +385,178 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     })
 
-    return [statusTool, readActiveTool, readRelatedTool]
+    function parseOptionalRegionBbox(args) {
+      const coords = [args.bbox_x1, args.bbox_y1, args.bbox_x2, args.bbox_y2]
+      const providedCount = coords.filter((v) => v !== undefined && v !== null).length
+      if (providedCount === 0) return { ok: true, regionBbox: null }
+      if (providedCount !== 4) {
+        return {
+          ok: false,
+          reason_code: 'incomplete_bbox_filter',
+          error: 'Provide all four bbox_x1, bbox_y1, bbox_x2, and bbox_y2 coordinates when filtering by region.',
+        }
+      }
+      return {
+        ok: true,
+        regionBbox: {
+          x1: args.bbox_x1,
+          y1: args.bbox_y1,
+          x2: args.bbox_x2,
+          y2: args.bbox_y2,
+        },
+      }
+    }
+
+    const layoutFilterParams = {
+      layer_filter: {
+        type: 'string',
+        description: 'Optional physical layer name (e.g. "cond") or numeric layer number to filter shapes.',
+      },
+      net_filter: {
+        type: 'string',
+        description: 'Optional net name to filter shapes, instances, nets, and terminals.',
+      },
+      bbox_x1: {
+        type: 'number',
+        description: 'Optional spatial query window X1 in layout user units (requires bbox_y1, bbox_x2, bbox_y2).',
+      },
+      bbox_y1: {
+        type: 'number',
+        description: 'Optional spatial query window Y1 in layout user units.',
+      },
+      bbox_x2: {
+        type: 'number',
+        description: 'Optional spatial query window X2 in layout user units.',
+      },
+      bbox_y2: {
+        type: 'number',
+        description: 'Optional spatial query window Y2 in layout user units.',
+      },
+      max_shapes: {
+        type: 'integer',
+        description: 'Maximum shapes to return (1..200, default 50).',
+      },
+      max_instances: {
+        type: 'integer',
+        description: 'Maximum instances to return (1..200, default 50).',
+      },
+      max_nets: {
+        type: 'integer',
+        description: 'Maximum nets to return (1..200, default 50).',
+      },
+    }
+
+    const readActiveLayoutTool = defineReadTool({
+      name: 'ads_read_active_layout',
+      description:
+        'Read bounded actual physical layout data (user units, overall bbox, resolved technology layers, per-layer shape counts, bounded shapes, instances, terminals/pins, nets, provenance, and explicit verification limits) of the active layout captured for this user turn. Supports optional spatial (bbox), layer, and net filters without requiring user selection.',
+      parameters: {
+        ...layoutFilterParams,
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, reason_code: 'context_capture_disabled' }
+        }
+        const snap = state.turnSnapshot
+        if (!snap) {
+          return { ok: false, reason_code: 'no_turn_snapshot_captured' }
+        }
+        if (snap.status !== 'connected' || !snap.active_design) {
+          return {
+            ok: false,
+            status: snap.status,
+            reason_code: snap.reason_code ?? 'no_active_design',
+          }
+        }
+
+        const parsedBox = parseOptionalRegionBbox(args)
+        if (!parsedBox.ok) return parsedBox
+
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+
+        const result = await resolved.provider.readLayoutContents({
+          library: snap.active_design.library,
+          cell: snap.active_design.cell,
+          view: snap.active_design.view,
+          expectedWorkspace: snap.workspace,
+          regionBbox: parsedBox.regionBbox,
+          layerFilter: args.layer_filter ?? null,
+          netFilter: args.net_filter ?? null,
+          maxShapes: args.max_shapes ?? 50,
+          maxInstances: args.max_instances ?? 50,
+          maxNets: args.max_nets ?? 50,
+          signal: exec?.signal,
+        })
+        return {
+          ...result,
+          active_design_referent: snap.active_design,
+        }
+      },
+    })
+
+    const readRelatedLayoutTool = defineReadTool({
+      name: 'ads_read_layout',
+      description:
+        'Read bounded actual physical layout data of a specific layout cellview (e.g. a referenced child layout) within the currently bound ADS workspace on demand, with optional spatial/layer/net filters. Does not index the whole workspace and does not change the active design context.',
+      parameters: {
+        library: {
+          type: 'string',
+          required: true,
+          description: 'Open library name inside the bound ADS workspace.',
+        },
+        cell: {
+          type: 'string',
+          required: true,
+          description: 'Cell name to inspect.',
+        },
+        view: {
+          type: 'string',
+          description: 'Layout view name (defaults to "layout").',
+        },
+        ...layoutFilterParams,
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, reason_code: 'context_capture_disabled' }
+        }
+
+        const parsedBox = parseOptionalRegionBbox(args)
+        if (!parsedBox.ok) return parsedBox
+
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+
+        const expectedWs = state.turnSnapshot?.workspace ?? null
+        const result = await resolved.provider.readLayoutContents({
+          library: args.library,
+          cell: args.cell,
+          view: args.view ?? 'layout',
+          expectedWorkspace: expectedWs,
+          regionBbox: parsedBox.regionBbox,
+          layerFilter: args.layer_filter ?? null,
+          netFilter: args.net_filter ?? null,
+          maxShapes: args.max_shapes ?? 50,
+          maxInstances: args.max_instances ?? 50,
+          maxNets: args.max_nets ?? 50,
+          signal: exec?.signal,
+        })
+        return {
+          ...result,
+          active_design_unchanged: state.turnSnapshot?.active_design ?? null,
+        }
+      },
+    })
+
+    return [statusTool, readActiveTool, readRelatedTool, readActiveLayoutTool, readRelatedLayoutTool]
   }
 
   async function dispose() {

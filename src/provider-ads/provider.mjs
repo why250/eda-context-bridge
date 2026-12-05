@@ -17,6 +17,7 @@ import {
   validateFocusSnapshot,
 } from '../context-core/index.mjs'
 import {
+  buildBoundedLayoutReadQuery,
   buildBoundedSchematicReadQuery,
   buildL0FocusPythonQuery,
   extractPrefixedJson,
@@ -346,6 +347,69 @@ export class AdsContextProvider {
             ok: false,
             status: 'unavailable',
             reason_code: 'schematic_read_failed',
+          }
+        }
+        return extractPrefixedJson(execData.stdout)
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+
+  /**
+   * Perform a bounded, read-only L1 layout content inspection (layers, bbox,
+   * shapes, instances, nets, pins) with optional spatial/layer/net filters
+   * inside the bound workspace without changing the active GUI window.
+   */
+  async readLayoutContents({
+    library,
+    cell,
+    view = 'layout',
+    expectedWorkspace = null,
+    regionBbox = null,
+    layerFilter = null,
+    netFilter = null,
+    maxLayers = 64,
+    maxShapes = 50,
+    maxInstances = 50,
+    maxNets = 50,
+    maxShapeScan = 5000,
+    signal,
+    timeoutMs,
+  }) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const attached = await this.#ensureGuiSessionAttached(opSignal)
+        if (!attached.ok) {
+          return {
+            ok: false,
+            status: attached.status,
+            reason_code: attached.reasonCode,
+          }
+        }
+
+        const wsGuard = expectedWorkspace ?? this.#binding.workspace ?? attached.sessionInfo?.workspace_name ?? null
+        const code = buildBoundedLayoutReadQuery({
+          expectedWorkspace: wsGuard,
+          library,
+          cell,
+          view,
+          regionBbox,
+          layerFilter,
+          netFilter,
+          maxLayers,
+          maxShapes,
+          maxInstances,
+          maxNets,
+          maxShapeScan,
+        })
+
+        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+        const execData = parseMcpToolPayload(rawExec)
+        if (execData?.success !== true) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            reason_code: 'layout_read_failed',
           }
         }
         return extractPrefixedJson(execData.stdout)
