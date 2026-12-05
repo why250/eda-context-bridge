@@ -15,7 +15,7 @@ const SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'cmd', 'local_exec'])
 const SHELL_ADS_MCP_BYPASS_RE = /(^|[^A-Za-z0-9_.-])(ads-mcp|hpeesofsim)(\.exe)?(\s|["']|$)/i
 
 export const RAW_ADS_PYTHON_DENY_REASON =
-  'EDA Context Bridge read-only gate: direct calls to execute_python / start_local_session are denied in read-only mode (M2-M4) to prevent unapproved ADS mutations or headless session drift. Use ads_read_active_schematic to inspect the current schematic, ads_read_schematic to inspect a related cell in the bound workspace, or ads_context_status to inspect focus state.'
+  'EDA Context Bridge read-only gate: direct calls to execute_python / start_local_session are denied in read-only mode (M2-M4) to prevent unapproved ADS mutations or headless session drift. Use ads_read_active_schematic / ads_read_active_layout to inspect the current view, ads_read_schematic / ads_read_layout to inspect a related cell in the bound workspace, or ads_context_status to inspect focus state.'
 
 export const SHELL_ADS_BYPASS_DENY_REASON =
   'EDA Context Bridge read-only gate: invoking ads-mcp or ADS batch binaries through a shell tool is denied. Use the registered read-only ADS schematic tools instead.'
