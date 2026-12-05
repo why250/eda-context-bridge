@@ -1,0 +1,17 @@
+# Private connection configuration and runtime evidence
+.local/
+.runtime/
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.toml
+reports/private/
+artifacts/
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+coverage/
+*.log

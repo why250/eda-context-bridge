@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EDA focus snapshot (draft v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "eda",
+    "captured_at",
+    "status"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "eda": {
+      "enum": [
+        "ads"
+      ]
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "status": {
+      "enum": [
+        "connected",
+        "partial",
+        "unavailable",
+        "disconnected",
+        "timeout",
+        "ambiguous"
+      ]
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "workspace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "active_design": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "library",
+        "cell",
+        "view"
+      ],
+      "properties": {
+        "library": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "cell": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "view": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "selection": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "name"
+        ],
+        "properties": {
+          "type": {
+            "enum": [
+              "instance",
+              "net",
+              "pin",
+              "other"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "selection_truncated": {
+      "type": "boolean"
+    },
+    "modified": {
+      "type": "boolean"
+    },
+    "reason_code": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,64}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "connected"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "session_id",
+          "workspace",
+          "active_design",
+          "selection",
+          "selection_truncated"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "unavailable",
+              "disconnected",
+              "timeout",
+              "ambiguous"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason_code"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "active_design"
+              ]
+            },
+            {
+              "required": [
+                "selection"
+              ]
+            },
+            {
+              "required": [
+                "workspace"
+              ]
+            },
+            {
+              "required": [
+                "selection_truncated"
+              ]
+            },
+            {
+              "required": [
+                "modified"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
