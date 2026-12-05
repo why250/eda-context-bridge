@@ -1,0 +1,369 @@
+// Minimal read-only ADS 2027 context provider over official `ads-mcp`.
+//
+// Responsibilities:
+// - Serialize MCP access so context capture and bounded reads never interleave.
+// - Enforce explicit session binding (`resolveTargetSession`) with zero fallback
+//   to stale context or arbitrary sessions.
+// - Enforce bounded deadlines (`timeoutMs` + caller `AbortSignal`) returning
+//   deterministic `status: "timeout"` snapshots on expiry.
+// - Validate every emitted snapshot against `focus-context.schema.json`.
+
+import {
+  createConnectedSnapshot,
+  createErrorSnapshot,
+  createNoDesignSnapshot,
+  nowUtcIso,
+  resolveTargetSession,
+  validateFocusSnapshot,
+} from '../context-core/index.mjs'
+import {
+  buildBoundedSchematicReadQuery,
+  buildL0FocusPythonQuery,
+  extractPrefixedJson,
+} from './queries.mjs'
+
+class TimeoutError extends Error {
+  constructor(message = 'Operation timed out') {
+    super(message)
+    this.name = 'TimeoutError'
+  }
+}
+
+class CallerAbortedError extends Error {
+  constructor(message = 'Caller aborted operation') {
+    super(message)
+    this.name = 'CallerAbortedError'
+  }
+}
+
+function parseMcpToolPayload(rawResult) {
+  if (rawResult === null || rawResult === undefined) {
+    throw new Error('Empty MCP tool result')
+  }
+  if (rawResult.structuredContent && typeof rawResult.structuredContent === 'object') {
+    return rawResult.structuredContent
+  }
+  if (Array.isArray(rawResult.content)) {
+    const textPart = rawResult.content.find((c) => c && c.type === 'text' && typeof c.text === 'string')
+    if (textPart) {
+      return JSON.parse(textPart.text)
+    }
+  }
+  if (typeof rawResult === 'object' && !Array.isArray(rawResult) && !('content' in rawResult)) {
+    return rawResult
+  }
+  throw new Error('Unrecognized MCP tool result envelope')
+}
+
+function withDeadline(promiseFactory, { timeoutMs, callerSignal }) {
+  const controller = new AbortController()
+  let timer = null
+  let callerListener = null
+
+  if (callerSignal?.aborted) {
+    controller.abort(callerSignal.reason)
+    return Promise.reject(new CallerAbortedError())
+  }
+
+  return new Promise((resolve, reject) => {
+    if (callerSignal) {
+      callerListener = () => {
+        controller.abort(callerSignal.reason)
+        reject(new CallerAbortedError())
+      }
+      callerSignal.addEventListener('abort', callerListener, { once: true })
+    }
+
+    timer = setTimeout(() => {
+      controller.abort(new TimeoutError())
+      reject(new TimeoutError(`Deadline of ${timeoutMs}ms exceeded`))
+    }, timeoutMs)
+
+    Promise.resolve()
+      .then(() => promiseFactory(controller.signal))
+      .then(resolve, reject)
+  }).finally(() => {
+    if (timer !== null) clearTimeout(timer)
+    if (callerSignal && callerListener) {
+      callerSignal.removeEventListener('abort', callerListener)
+    }
+  })
+}
+
+export class AdsContextProvider {
+  #mcpCaller
+  #binding
+  #timeoutMs
+  #nowFn
+  #queue = Promise.resolve()
+
+  /**
+   * @param {object} options
+   * @param {{ callTool: (name: string, args: object, opts?: { signal?: AbortSignal }) => Promise<any> }} options.mcpCaller
+   * @param {ReturnType<import('../context-core/index.mjs').createSessionBinding>} options.binding
+   * @param {number} [options.timeoutMs=5000]
+   * @param {() => string} [options.nowFn]
+   */
+  constructor({ mcpCaller, binding, timeoutMs = 5000, nowFn = nowUtcIso }) {
+    if (!mcpCaller || typeof mcpCaller.callTool !== 'function') {
+      throw new Error('AdsContextProvider requires an mcpCaller with callTool(name, args, opts)')
+    }
+    if (!binding || typeof binding.serverName !== 'string') {
+      throw new Error('AdsContextProvider requires a valid SessionBinding')
+    }
+    this.#mcpCaller = mcpCaller
+    this.#binding = binding
+    this.#timeoutMs = Math.max(100, Number(timeoutMs) || 5000)
+    this.#nowFn = nowFn
+  }
+
+  get binding() {
+    return this.#binding
+  }
+
+  #enqueue(task, { timeoutMs = this.#timeoutMs, signal } = {}) {
+    const run = () => withDeadline((combinedSignal) => task(combinedSignal), { timeoutMs, callerSignal: signal })
+    const next = this.#queue.then(run, run)
+    // Prevent unhandled rejections from poisoning future serialized calls.
+    this.#queue = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  async #ensureGuiSessionAttached(signal) {
+    const rawList = await this.#mcpCaller.callTool('list_sessions', {}, { signal })
+    const listData = parseMcpToolPayload(rawList)
+    if (listData?.error) {
+      return {
+        ok: false,
+        status: 'disconnected',
+        reasonCode: 'list_sessions_failed',
+        sessionId: this.#binding.sessionId ?? undefined,
+      }
+    }
+
+    const resolved = resolveTargetSession(listData?.sessions ?? [], this.#binding)
+    if (!resolved.ok) {
+      return resolved
+    }
+
+    const targetPid = Number(resolved.session.id ?? resolved.session.pid)
+    const targetSessionId = String(targetPid)
+    const alreadyConnected =
+      listData?.mode === 'remote' && Number(listData?.active) === targetPid
+
+    if (!alreadyConnected) {
+      const rawConn = await this.#mcpCaller.callTool(
+        'connect_session',
+        { session_id: targetPid },
+        { signal }
+      )
+      const connData = parseMcpToolPayload(rawConn)
+      if (!connData?.connected || connData?.mode !== 'remote') {
+        const errMsg = String(connData?.error ?? '')
+        const isNotFound = /not found/i.test(errMsg)
+        return {
+          ok: false,
+          status: 'disconnected',
+          reasonCode: isNotFound ? 'bound_session_not_found' : 'connect_session_failed',
+          sessionId: targetSessionId,
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      sessionId: targetSessionId,
+      sessionInfo: resolved.session,
+    }
+  }
+
+  /**
+   * Capture a fresh, schema-validated L0 focus snapshot from the bound remote
+   * ADS 2027 GUI session. Never returns cached state on failure.
+   */
+  async captureFocusSnapshot({ signal, timeoutMs } = {}) {
+    const capturedAt = this.#nowFn()
+    try {
+      const snap = await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return createErrorSnapshot({
+              status: attached.status,
+              reasonCode: attached.reasonCode,
+              sessionId: attached.sessionId,
+              capturedAt,
+            })
+          }
+
+          const rawExec = await this.#mcpCaller.callTool(
+            'execute_python',
+            { code: buildL0FocusPythonQuery() },
+            { signal: opSignal }
+          )
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            const errText = String(execData?.error ?? execData?.stderr ?? '')
+            if (/no active session|connection|closed|eof/i.test(errText)) {
+              return createErrorSnapshot({
+                status: 'disconnected',
+                reasonCode: 'session_disconnected',
+                sessionId: attached.sessionId,
+                capturedAt,
+              })
+            }
+            return createErrorSnapshot({
+              status: 'unavailable',
+              reasonCode: 'python_probe_failed',
+              sessionId: attached.sessionId,
+              capturedAt,
+            })
+          }
+
+          let probe
+          try {
+            probe = extractPrefixedJson(execData.stdout)
+          } catch {
+            return createErrorSnapshot({
+              status: 'unavailable',
+              reasonCode: 'invalid_probe_output',
+              sessionId: attached.sessionId,
+              capturedAt,
+            })
+          }
+
+          if (probe.kind === 'connected') {
+            return createConnectedSnapshot({
+              sessionId: attached.sessionId,
+              workspace: probe.workspace,
+              activeDesign: probe.active_design,
+              modified: probe.modified,
+              selectionStatus: probe.selection_status,
+              selection: probe.selection,
+              selectionTruncated: probe.selection_truncated,
+              capturedAt,
+            })
+          }
+
+          if (probe.kind === 'no_design') {
+            return createNoDesignSnapshot({
+              sessionId: attached.sessionId,
+              workspace: probe.workspace,
+              reasonCode: probe.reason_code || 'no_open_design_window',
+              capturedAt,
+            })
+          }
+
+          return createErrorSnapshot({
+            status: 'unavailable',
+            reasonCode: probe.reason_code || 'probe_unavailable',
+            sessionId: attached.sessionId,
+            capturedAt,
+          })
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+
+      const check = validateFocusSnapshot(snap)
+      if (!check.valid) {
+        return createErrorSnapshot({
+          status: 'unavailable',
+          reasonCode: 'invalid_provider_payload',
+          capturedAt,
+        })
+      }
+      return snap
+    } catch (err) {
+      if (err instanceof TimeoutError) {
+        return createErrorSnapshot({
+          status: 'timeout',
+          reasonCode: 'capture_deadline_exceeded',
+          sessionId: this.#binding.sessionId ?? undefined,
+          capturedAt,
+        })
+      }
+      if (err instanceof CallerAbortedError) {
+        return createErrorSnapshot({
+          status: 'unavailable',
+          reasonCode: 'capture_aborted',
+          sessionId: this.#binding.sessionId ?? undefined,
+          capturedAt,
+        })
+      }
+      return createErrorSnapshot({
+        status: 'disconnected',
+        reasonCode: 'mcp_transport_disconnected',
+        sessionId: this.#binding.sessionId ?? undefined,
+        capturedAt,
+      })
+    }
+  }
+
+  /**
+   * Perform a bounded, read-only L1 schematic content inspection for a cellview
+   * inside the bound workspace without changing the active GUI window.
+   */
+  async readSchematicContents({
+    library,
+    cell,
+    view = 'schematic',
+    expectedWorkspace = null,
+    maxInstances = 50,
+    maxNets = 50,
+    maxParams = 12,
+    signal,
+    timeoutMs,
+  }) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const attached = await this.#ensureGuiSessionAttached(opSignal)
+        if (!attached.ok) {
+          return {
+            ok: false,
+            status: attached.status,
+            reason_code: attached.reasonCode,
+          }
+        }
+
+        const wsGuard = expectedWorkspace ?? this.#binding.workspace ?? attached.sessionInfo?.workspace_name ?? null
+        const code = buildBoundedSchematicReadQuery({
+          expectedWorkspace: wsGuard,
+          library,
+          cell,
+          view,
+          maxInstances,
+          maxNets,
+          maxParams,
+        })
+
+        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+        const execData = parseMcpToolPayload(rawExec)
+        if (execData?.success !== true) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            reason_code: 'schematic_read_failed',
+          }
+        }
+        return extractPrefixedJson(execData.stdout)
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+
+  /**
+   * Cleanly detach `ads-mcp` from the remote ADS GUI session (`mode -> "idle"`).
+   */
+  async disconnect({ signal, timeoutMs } = {}) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const raw = await this.#mcpCaller.callTool('disconnect_session', {}, { signal: opSignal })
+        return parseMcpToolPayload(raw)
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+}

@@ -32,6 +32,6 @@ This is the **target experience**, not a claim of implemented or tested features
 
 ## Status
 
-M0 capability discovery completed on 2026-12-05: remote ADS 2027 live GUI context & bounded schematic/layout read-only probes passed ([M0 ADS report](docs/reports/M0-ads-live-context.md)), and the DSH per-turn context injection seam was verified in an isolated DSH 0.2.3-alpha.3 instance ([M0 DSH report](docs/reports/M0-dsh-seam.md)). Next milestone is **M1** (minimal ADS provider and context core); see [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and [capability ledger](docs/ads-context-capabilities.md).
+**M0** ([ADS report](docs/reports/M0-ads-live-context.md), [DSH report](docs/reports/M0-dsh-seam.md)) and **M1** ([M1 report](docs/reports/M1-ads-provider-context-core.md)) are verified as of 2026-12-05: `src/context-core` and `src/provider-ads` capture schema-validated L0 snapshots and bounded read-only schematic data from a live remote ADS 2027 GUI over SSH. Next milestone is **M2** (DSH plugin, capture on user submit); see [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and [capability ledger](docs/ads-context-capabilities.md).
 
 The project is independent of a specific host inventory and proprietary PDK. Keep credentials, host aliases, proprietary design data and local connection settings out of Git. Future Virtuoso or other client adapters are possible, but not part of the first implementation.
