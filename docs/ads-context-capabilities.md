@@ -1,6 +1,6 @@
 # ADS / DSH capability ledger
 
-Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-rc.5` and `0.2.2-rc.5`) verification across M0–M7A ([M0 ADS](reports/M0-ads-live-context.md), [M0 DSH](reports/M0-dsh-seam.md), [M1](reports/M1-ads-provider-context-core.md), [M2/M3](reports/M3-context-panel-and-real-dsh.md), [M4](reports/M4-layout-context-and-inspection.md), [M5](reports/M5-approved-action-round-trip.md), [M6](reports/M6-dds-context-and-inspection.md), [M7A](reports/M7A-approved-execution-hardening.md)).
+Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-rc.5` and `0.2.2-rc.5`) verification across M0–M7B ([M0 ADS](reports/M0-ads-live-context.md), [M0 DSH](reports/M0-dsh-seam.md), [M1](reports/M1-ads-provider-context-core.md), [M2/M3](reports/M3-context-panel-and-real-dsh.md), [M4](reports/M4-layout-context-and-inspection.md), [M5](reports/M5-approved-action-round-trip.md), [M6](reports/M6-dds-context-and-inspection.md), [M7A](reports/M7A-approved-execution-hardening.md), [M7B](reports/M7B-result-provenance-and-metrics.md)).
 
 | Capability | Status | Evidence / verified API |
 |---|---|---|
@@ -27,14 +27,14 @@ Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-r
 
 ## M7 probes and gates
 
-M7A is verified within its tested DSH/ADS scope; M7B–M7D remain **NOT RUN**.
+M7A and M7B are verified within their tested DSH/ADS scopes; M7C–M7D remain **NOT RUN**.
 
 | Capability | Status | Evidence required / observed |
 |---|---|---|
 | Plan-bound approval and fail-closed action profile (M7A) | **VERIFIED (live ADS + DSH `0.2.1-rc.5` / `0.2.2-rc.5`)** | Restricted `approved-only` overlay + monotonic `ctx.tools.guard` blocks shell/file/PTY/PTC/workflow/subagent/direct-MCP routes; degrades to `read-only` if `ctx.tools.guard` absent; Web `connection.admit` + same-origin + session-ownership + `403 programmatic_approval_disabled`; `tools/result` sync verified on both `0.2.1-rc.5` message denials and `0.2.2-rc.5` `ApprovalError` codes ([M7A report](reports/M7A-approved-execution-hardening.md)) |
 | Relevant topology/target/state fingerprint, including save-only plan (M7A) | **VERIFIED (live ADS + synthetic harness)** | `sha256-canonical-schematic-v1` + `workspace_path_sha256`/PID/host bound in propose/apply/save-only plans with `state_fingerprint_incomplete` cap guard; same-count rewiring/replacement/pose proven in Python/Node suite and non-target `VAR` drift caught live (`design_state_changed_since_plan`, `mutated: false`) ([M7A report](reports/M7A-approved-execution-hardening.md)) |
 | Deterministic dispatch and unknown-outcome reconciliation (M7A) | **VERIFIED (fault-injected + live DSH)** | Batch-vs-single `ctx.tools.execute` probe restricted to `list_sessions` with zero post-dispatch fallback; `executing`/`applied`/`rejected`/`invalidated`/`expired`/`failed_no_change`/`partial`/`unknown` outcomes; post-`unknown` mutation lock cleared only by independent read-only schematic reconciliation ([M7A report](reports/M7A-approved-execution-hardening.md)) |
-| Dataset source and input revision association | NOT RUN | Authoritative metadata or project-owned run receipt with explicit coverage |
-| Exact bounded numerical metrics by sweep condition | NOT RUN | Known analytical/numerical fixture and real ADS result comparison |
+| Dataset source and input revision association (M7B) | **VERIFIED (live ADS + synthetic harness)** | ADS 2027 `keysight.ads.dataset.Dataset` lacks native design provenance; [`RunReceiptStore`](../src/dsh-eda-context/receipt-store.mjs) + `PY_RESULT_PROVENANCE_HELPER` separate `source_verified`/`source_candidate`/`source_unknown` and `freshness_matched`/`stale`/`unknown` across schematic/hierarchy/dataset changes and per-trace `.dds` dataset refs ([M7B report](reports/M7B-result-provenance-and-metrics.md)) |
+| Exact bounded numerical metrics by sweep condition (M7B) | **VERIFIED (live ADS + synthetic RC LPF)** | `ads_read_dataset` computes full-resolution 1-D AC/SP `peak`/`minimum`/`reference`/`cutoff_crossing`/`freq_lookups` with explicit `already_db` vs `amplitude_20log10` vs `power_10log10`, rejects multi-sweep ambiguity (`ambiguous_sweep_condition`), blocks out-of-domain extrapolation, and enforces `max_file_bytes`/`max_rows` pre-checks ([M7B report](reports/M7B-result-provenance-and-metrics.md)) |
 | Native simulation start, completion, dataset identification | NOT RUN | Installed ADS API documentation and disposable real run |
 | Real LLM interactive design/simulation loop | NOT RUN | User-authorized model, actual Web interaction and sanitized evidence |

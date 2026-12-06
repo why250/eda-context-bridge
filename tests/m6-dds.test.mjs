@@ -272,8 +272,8 @@ if ws_ctx:
 
 ${generatedCode}
 `
-  const res = spawnSync('python', ['-c', harness], { encoding: 'utf8' })
-  assert.equal(res.status, 0, `Python execution failed: ${res.stderr}`)
+  const res = spawnSync('python', ['-'], { input: harness, encoding: 'utf8' })
+  assert.equal(res.status, 0, `Python execution failed: ${res.stderr || res.error?.message}`)
   return extractPrefixedJson(res.stdout)
 }
 

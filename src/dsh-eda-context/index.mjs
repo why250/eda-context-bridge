@@ -28,6 +28,7 @@ import {
   EditPlanStore,
   MAX_PLAN_OPERATIONS,
 } from './plan-store.mjs'
+import { RunReceiptStore } from './receipt-store.mjs'
 import { registerSafetyGate } from './safety-gate.mjs'
 import { defineReadTool } from './tool-helper.mjs'
 import { registerWebRoutes } from './web-routes.mjs'
@@ -39,7 +40,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit native user approval, revalidates live state/fingerprint, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design. If an approved execution returns outcome "unknown" or "partial", do not retry blindly — first inspect the affected schematic via ads_read_active_schematic or ads_read_schematic to reconcile actual live state.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit native user approval, revalidates live state/fingerprint, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design. If an approved execution returns outcome "unknown" or "partial", do not retry blindly — first inspect the affected schematic via ads_read_active_schematic or ads_read_schematic to reconcile actual live state.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -62,7 +63,22 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   })
   const stdioPool = new ProjectMcpClientPool()
   const sessionStates = new Map()
+  const receiptStores = new Map()
   let activePromptSessionKey = DEFAULT_SESSION_KEY
+
+  function getReceiptStoreForSession(sessionKey) {
+    const wsPath = workspaceForSession(sessionKey)
+    const cacheKey = pluginConfig.persistRunReceipts === false ? '__mem__' : wsPath
+    let store = receiptStores.get(cacheKey)
+    if (!store) {
+      store = new RunReceiptStore({
+        workspacePath: wsPath,
+        persist: pluginConfig.persistRunReceipts !== false,
+      })
+      receiptStores.set(cacheKey, store)
+    }
+    return store
+  }
 
   const hasHostGateSupport =
     typeof ctx?.on === 'function' && typeof ctx?.tools?.guard === 'function'
@@ -1081,6 +1097,11 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         if (!resolved.ok || !resolved.provider) {
           return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
+        const dsCandidateName = snap.active_dds.default_dataset || snap.active_dds.name
+        const expectedReceipt = getReceiptStoreForSession(key).findLatestReceipt({
+          datasetName: dsCandidateName,
+          workspace: snap.workspace,
+        })
         const result = await resolved.provider.readDdsContents({
           ddsName: snap.active_dds.file_name || snap.active_dds.name,
           pageName: args.page_name ?? null,
@@ -1090,6 +1111,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           maxObjects: args.max_objects ?? 60,
           maxPoints: args.max_points ?? 20,
           expectedWorkspace: snap.workspace,
+          expectedReceipt,
           signal: exec?.signal,
         })
         return {
@@ -1122,6 +1144,10 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
         const expectedWs = state.turnSnapshot?.workspace ?? null
+        const expectedReceipt = getReceiptStoreForSession(key).findLatestReceipt({
+          datasetName: args.dds_name,
+          workspace: expectedWs,
+        })
         const result = await resolved.provider.readDdsContents({
           ddsName: args.dds_name,
           pageName: args.page_name ?? null,
@@ -1131,6 +1157,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           maxObjects: args.max_objects ?? 60,
           maxPoints: args.max_points ?? 20,
           expectedWorkspace: expectedWs,
+          expectedReceipt,
           signal: exec?.signal,
         })
         return {
@@ -1143,7 +1170,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     const readDatasetTool = defineReadTool({
       name: 'ads_read_dataset',
       description:
-        'Read bounded numerical summary statistics and uniformly sampled data rows from a simulation .ds dataset inside the bound ADS workspace without changing active focus.',
+        'Read bounded numerical summary statistics, provenance/freshness association, uniformly sampled data rows, and optional deterministic 1-D AC/SP frequency metrics (peak, min, reference gain, -3 dB crossing, frequency lookups) from a simulation .ds dataset inside the bound ADS workspace without changing active focus.',
       parameters: {
         dataset_name: {
           type: 'string',
@@ -1152,7 +1179,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         },
         block_name: {
           type: 'string',
-          description: 'Optional varblock name (e.g. "SP1.SP" or "Sweep1.DC1.DC").',
+          description: 'Optional varblock name (e.g. "SP1.SP" or "AC1.AC").',
         },
         variables: {
           type: 'string',
@@ -1166,6 +1193,45 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           type: 'integer',
           description: 'Maximum varblocks to inspect when block_name is omitted (1..16, default 4).',
         },
+        metric_variable: {
+          type: 'string',
+          description: 'Optional dependent variable name for exact full-resolution 1-D frequency metric extraction (e.g. "S(2,1)", "Vout", "IDS.i").',
+        },
+        condition_json: {
+          type: 'string',
+          description: 'Optional JSON object fixing outer sweep variables for multi-dimensional sweeps (e.g. "{\\"VGS\\": 1.0, \\"VDS\\": 2.0}").',
+        },
+        target_freqs_hz: {
+          type: 'string',
+          description: 'Optional comma-separated or JSON array of frequencies in Hz (max 16) for exact lookup or linear interpolation (no extrapolation).',
+        },
+        representation: {
+          type: 'string',
+          enum: ['auto', 'complex_voltage_ratio', 'complex_s_param', 'linear_mag', 'power_linear', 'db20', 'db10', 'real'],
+          description: 'Signal scaling mode: amplitude (20*log10) vs power (10*log10) vs already-dB vs real.',
+        },
+        already_db: {
+          type: 'boolean',
+          description: 'Set true when the column values are already expressed in dB so log10 conversion is not repeated.',
+        },
+        reference_mode: {
+          type: 'string',
+          enum: ['low_freq', 'peak', 'at_freq'],
+          description: 'Reference level for -3 dB crossing calculation (default "low_freq").',
+        },
+        reference_freq_hz: {
+          type: 'number',
+          description: 'Frequency in Hz used when reference_mode is "at_freq".',
+        },
+        cutoff_drop_db: {
+          type: 'number',
+          description: 'Drop in dB below reference for crossing detection (default 3.0).',
+        },
+        interp: {
+          type: 'string',
+          enum: ['linear', 'exact_only'],
+          description: 'Frequency point lookup mode (default "linear"; no extrapolation beyond sweep range).',
+        },
       },
       async execute(args, exec) {
         const key = sessionKeyFromAgent(exec?.agent)
@@ -1173,11 +1239,41 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         if (!state.enabled) {
           return { ok: false, reason_code: 'context_capture_disabled' }
         }
+        let parsedCondition = null
+        if (typeof args.condition_json === 'string' && args.condition_json.trim()) {
+          try {
+            const c = JSON.parse(args.condition_json)
+            if (!c || typeof c !== 'object' || Array.isArray(c)) {
+              return { ok: false, reason_code: 'invalid_sweep_condition', error: 'condition_json must be a JSON object' }
+            }
+            parsedCondition = c
+          } catch (err) {
+            return { ok: false, reason_code: 'invalid_sweep_condition', error: String(err?.message ?? err) }
+          }
+        }
+        let parsedFreqs = null
+        if (typeof args.target_freqs_hz === 'string' && args.target_freqs_hz.trim()) {
+          const rawF = args.target_freqs_hz.trim()
+          if (rawF.startsWith('[')) {
+            try {
+              const arr = JSON.parse(rawF)
+              if (Array.isArray(arr)) parsedFreqs = arr.map((x) => Number(x)).filter((x) => Number.isFinite(x))
+            } catch {
+              return { ok: false, reason_code: 'invalid_target_freqs_hz' }
+            }
+          } else {
+            parsedFreqs = rawF.split(',').map((s) => Number(s.trim())).filter((x) => Number.isFinite(x))
+          }
+        }
         const resolved = resolveProviderForSession(key)
         if (!resolved.ok || !resolved.provider) {
           return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
         const expectedWs = state.turnSnapshot?.workspace ?? null
+        const expectedReceipt = getReceiptStoreForSession(key).findLatestReceipt({
+          datasetName: args.dataset_name,
+          workspace: expectedWs,
+        })
         const result = await resolved.provider.readDatasetContents({
           datasetName: args.dataset_name,
           blockName: args.block_name ?? null,
@@ -1185,6 +1281,16 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           maxPoints: args.max_points ?? 25,
           maxBlocks: args.max_blocks ?? 4,
           expectedWorkspace: expectedWs,
+          expectedReceipt,
+          metricVariable: args.metric_variable ?? null,
+          condition: parsedCondition,
+          targetFreqsHz: parsedFreqs,
+          representation: args.representation ?? 'auto',
+          alreadyDb: Boolean(args.already_db),
+          referenceMode: args.reference_mode ?? 'low_freq',
+          referenceFreqHz: args.reference_freq_hz ?? null,
+          cutoffDropDb: args.cutoff_drop_db ?? 3.0,
+          interp: args.interp ?? 'linear',
           signal: exec?.signal,
         })
         return {
@@ -1217,6 +1323,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   return {
     internalCallIds,
     planStore,
+    getReceiptStoreForSession,
     captureForTurn,
     refreshSessionSnapshot,
     setSessionEnabled,
