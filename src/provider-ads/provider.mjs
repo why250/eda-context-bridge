@@ -334,6 +334,7 @@ export class AdsContextProvider {
     maxInstances = 50,
     maxNets = 50,
     maxParams = 12,
+    includeFingerprint = false,
     signal,
     timeoutMs,
   }) {
@@ -357,6 +358,7 @@ export class AdsContextProvider {
           maxInstances,
           maxNets,
           maxParams,
+          includeFingerprint,
         })
 
         const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
@@ -585,8 +587,8 @@ export class AdsContextProvider {
   }
 
   /**
-   * Read-only pre-flight inspection for minting a bounded M5 schematic edit or
-   * save plan against the currently active schematic window. Performs zero mutations.
+   * Read-only pre-flight inspection for minting a bounded M5/M7A schematic edit
+   * or save plan against the currently active schematic window. Performs zero mutations.
    */
   async inspectSchematicEditPlan({
     expectedWorkspace,
@@ -597,50 +599,89 @@ export class AdsContextProvider {
     signal,
     timeoutMs,
   }) {
-    return this.#enqueue(
-      async (opSignal) => {
-        const attached = await this.#ensureGuiSessionAttached(opSignal)
-        if (!attached.ok) {
-          return {
-            ok: false,
-            status: attached.status,
-            reason_code: attached.reasonCode,
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return {
+              ok: false,
+              status: attached.status,
+              reason_code: attached.reasonCode,
+            }
           }
-        }
-        const code = buildInspectSchematicEditPlanQuery({
-          expectedWorkspace,
-          library,
-          cell,
-          view,
-          operations,
-        })
-        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
-        const execData = parseMcpToolPayload(rawExec)
-        if (execData?.success !== true) {
-          return {
-            ok: false,
-            status: 'unavailable',
-            reason_code: 'plan_inspect_failed',
-            error: String(execData?.error ?? execData?.stderr ?? ''),
+          const code = buildInspectSchematicEditPlanQuery({
+            expectedWorkspace,
+            library,
+            cell,
+            view,
+            operations,
+          })
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              status: 'unavailable',
+              reason_code: 'plan_inspect_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
           }
-        }
-        const parsed = extractPrefixedJson(execData.stdout)
-        return {
-          ...parsed,
-          session_id: attached.sessionId,
-        }
-      },
-      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
-    )
+          const parsed = extractPrefixedJson(execData.stdout)
+          if (!parsed?.ok) {
+            return {
+              ...parsed,
+              session_id: attached.sessionId,
+            }
+          }
+          const pre = parsed.preconditions ?? {}
+          if (!pre.fingerprint_sha256 || !pre.workspace_path_sha256) {
+            return {
+              ok: false,
+              reason_code: 'state_fingerprint_incomplete',
+              session_id: attached.sessionId,
+            }
+          }
+          return {
+            ...parsed,
+            session_id: attached.sessionId,
+            session_identity: {
+              session_id: attached.sessionId,
+              host: attached.sessionInfo?.host ? String(attached.sessionInfo.host) : null,
+              rpyc_port: attached.sessionInfo?.rpyc_port !== undefined && attached.sessionInfo?.rpyc_port !== null
+                ? Number(attached.sessionInfo.rpyc_port)
+                : null,
+              workspace_path_sha256: pre.workspace_path_sha256,
+              process_pid: pre.process_pid ?? null,
+              process_host: pre.process_host ?? null,
+            },
+          }
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        reason_code: err instanceof TimeoutError
+          ? 'plan_inspect_timeout'
+          : err instanceof CallerAbortedError
+            ? 'plan_inspect_aborted'
+            : 'plan_inspect_transport_error',
+        error: String(err?.message ?? err),
+      }
+    }
   }
 
   /**
-   * Execute an explicitly approved single-use M5 schematic plan after live target
-   * & precondition revalidation inside an atomic `db.Transaction`, then read back
-   * actual values. Never retries blindly on failure or disconnect.
+   * Execute an explicitly approved single-use M5/M7A schematic plan after live
+   * target & precondition revalidation inside an atomic `db.Transaction`, then
+   * read back actual values. Never retries blindly on failure, timeout, or disconnect,
+   * and distinguishes pre-dispatch failures (`mutated: false`) from post-dispatch
+   * unknown outcomes (`mutated: null`, `outcome: 'unknown'`).
    */
   async applyApprovedSchematicPlan({
     expectedSessionId,
+    expectedSessionIdentity = null,
     expectedWorkspace,
     library,
     cell,
@@ -651,47 +692,126 @@ export class AdsContextProvider {
     signal,
     timeoutMs,
   }) {
-    return this.#enqueue(
-      async (opSignal) => {
-        const attached = await this.#ensureGuiSessionAttached(opSignal)
-        if (!attached.ok) {
-          return {
-            ok: false,
-            mutated: false,
-            status: attached.status,
-            reason_code: attached.reasonCode,
+    let mutationDispatched = false
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return {
+              ok: false,
+              outcome: 'failed_no_change',
+              mutated: false,
+              saved: false,
+              status: attached.status,
+              reason_code: attached.reasonCode,
+            }
           }
-        }
-        if (expectedSessionId && String(attached.sessionId) !== String(expectedSessionId)) {
-          return {
-            ok: false,
-            mutated: false,
-            reason_code: 'session_id_changed_since_plan',
+          if (expectedSessionId && String(attached.sessionId) !== String(expectedSessionId)) {
+            return {
+              ok: false,
+              outcome: 'invalidated',
+              mutated: false,
+              saved: false,
+              reason_code: 'session_id_changed_since_plan',
+            }
           }
-        }
-        const code = buildApplyApprovedSchematicPlanQuery({
-          expectedWorkspace,
-          library,
-          cell,
-          view,
-          preconditions,
-          operations,
-          includeSave,
-        })
-        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
-        const execData = parseMcpToolPayload(rawExec)
-        if (execData?.success !== true) {
-          return {
-            ok: false,
-            mutated: null, // Unknown remote state on unmediated Python/transport error; fail closed!
-            reason_code: 'apply_execution_failed',
-            error: String(execData?.error ?? execData?.stderr ?? ''),
+          if (expectedSessionIdentity) {
+            const obsHost = attached.sessionInfo?.host ? String(attached.sessionInfo.host) : null
+            const obsPort = attached.sessionInfo?.rpyc_port !== undefined && attached.sessionInfo?.rpyc_port !== null
+              ? Number(attached.sessionInfo.rpyc_port)
+              : null
+            if (expectedSessionIdentity.host && obsHost && obsHost !== expectedSessionIdentity.host) {
+              return {
+                ok: false,
+                outcome: 'invalidated',
+                mutated: false,
+                saved: false,
+                reason_code: 'session_host_changed_since_plan',
+              }
+            }
+            if (
+              expectedSessionIdentity.rpyc_port !== null &&
+              expectedSessionIdentity.rpyc_port !== undefined &&
+              obsPort !== null &&
+              obsPort !== Number(expectedSessionIdentity.rpyc_port)
+            ) {
+              return {
+                ok: false,
+                outcome: 'invalidated',
+                mutated: false,
+                saved: false,
+                reason_code: 'session_rpyc_port_changed_since_plan',
+              }
+            }
           }
+          const code = buildApplyApprovedSchematicPlanQuery({
+            expectedWorkspace,
+            library,
+            cell,
+            view,
+            preconditions,
+            operations,
+            includeSave,
+          })
+          // Mark dispatch immediately before sending the mutating RPC so any
+          // subsequent timeout/abort/transport drop fails closed as `unknown`.
+          mutationDispatched = true
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              outcome: 'unknown',
+              mutated: null,
+              saved: null,
+              reason_code: 'apply_execution_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          try {
+            return extractPrefixedJson(execData.stdout)
+          } catch (parseErr) {
+            return {
+              ok: false,
+              outcome: 'unknown',
+              mutated: null,
+              saved: null,
+              reason_code: 'apply_malformed_response',
+              error: String(parseErr?.message ?? parseErr),
+            }
+          }
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+    } catch (err) {
+      if (!mutationDispatched) {
+        return {
+          ok: false,
+          outcome: 'failed_no_change',
+          mutated: false,
+          saved: false,
+          reason_code: err instanceof TimeoutError
+            ? 'apply_preflight_timeout'
+            : err instanceof CallerAbortedError
+              ? 'apply_preflight_aborted'
+              : 'apply_preflight_transport_error',
+          error: String(err?.message ?? err),
         }
-        return extractPrefixedJson(execData.stdout)
-      },
-      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
-    )
+      }
+      return {
+        ok: false,
+        outcome: 'unknown',
+        mutated: null,
+        saved: null,
+        reason_code: err instanceof TimeoutError
+          ? 'apply_timeout_unknown_state'
+          : err instanceof CallerAbortedError
+            ? 'apply_aborted_unknown_state'
+            : 'apply_transport_unknown_state',
+        error: String(err?.message ?? err),
+      }
+    }
   }
 
   /**

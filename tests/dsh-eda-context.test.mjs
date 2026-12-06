@@ -26,6 +26,8 @@ function createMockDshHost() {
   const contexts = new Map()
   const preStepHooks = []
   const preExecuteHooks = []
+  const toolGuards = []
+  const toolResultHooks = []
   const toolRegistry = new Map()
 
   const ctx = {
@@ -44,7 +46,13 @@ function createMockDshHost() {
       },
     },
     on(event, handler, opts = {}) {
-      const list = event === 'agent/pre-step' ? preStepHooks : event === 'tools/pre-execute' ? preExecuteHooks : null
+      const list = event === 'agent/pre-step'
+        ? preStepHooks
+        : event === 'tools/pre-execute'
+          ? preExecuteHooks
+          : event === 'tools/result'
+            ? toolResultHooks
+            : null
       if (!list) throw new Error(`Unsupported event ${event}`)
       if (opts?.prepend) list.unshift(handler)
       else list.push(handler)
@@ -60,6 +68,13 @@ function createMockDshHost() {
       },
       get(name) {
         return toolRegistry.get(name)
+      },
+      guard(fn) {
+        toolGuards.push(fn)
+        return () => {
+          const idx = toolGuards.indexOf(fn)
+          if (idx >= 0) toolGuards.splice(idx, 1)
+        }
       },
       async execute({ calls, signal, agent }) {
         const results = []
@@ -92,27 +107,43 @@ function createMockDshHost() {
           }
           const gateDecision = await runPreExec()
           if (gateDecision && (gateDecision.kind === 'deny' || gateDecision.kind === 'ask')) {
-            results.push({
-              callId: call.id,
-              result: {
-                isError: true,
-                gate: gateDecision.kind,
-                reason: gateDecision.reason,
-                content: [{ type: 'text', text: gateDecision.reason }],
-              },
-            })
+            const out = {
+              isError: true,
+              gate: gateDecision.kind,
+              reason: gateDecision.reason,
+              content: [{ type: 'text', text: gateDecision.reason }],
+            }
+            for (const h of toolResultHooks) h(execPayload, out)
+            results.push({ callId: call.id, result: out })
+            continue
+          }
+
+          let guardDenial
+          for (const g of toolGuards) {
+            guardDenial = g(execPayload)
+            if (guardDenial) break
+          }
+          if (guardDenial) {
+            const reason = typeof guardDenial === 'string' ? guardDenial : guardDenial.reason
+            const out = {
+              isError: true,
+              gate: 'deny',
+              reason,
+              content: [{ type: 'text', text: reason }],
+            }
+            for (const h of toolResultHooks) h(execPayload, out)
+            results.push({ callId: call.id, result: out })
             continue
           }
 
           const val = await def.execute(parsedArgs, { signal, agent })
-          results.push({
-            callId: call.id,
-            result: {
-              isError: false,
-              value: val,
-              content: def.output ? def.output.render(parsedArgs, val) : [{ type: 'text', text: JSON.stringify(val) }],
-            },
-          })
+          const okRes = {
+            isError: false,
+            value: val,
+            content: def.output ? def.output.render(parsedArgs, val) : [{ type: 'text', text: JSON.stringify(val) }],
+          }
+          for (const h of toolResultHooks) h(execPayload, okRes)
+          results.push({ callId: call.id, result: okRes })
         }
         return { results }
       },
@@ -253,6 +284,7 @@ test('M2 full flow: Turn 1 explain schematic (no selection), mid-turn focus stab
   applyPlugin(host.ctx, {
     serverName: 'ads-synth',
     sessionId: 888,
+    actionMode: 'read-only',
   })
 
   try {

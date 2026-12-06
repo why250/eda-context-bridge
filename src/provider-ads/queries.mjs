@@ -396,6 +396,7 @@ export function buildBoundedSchematicReadQuery({
   maxInstances = 50,
   maxNets = 50,
   maxParams = 12,
+  includeFingerprint = false,
 }) {
   const argsJson = JSON.stringify({
     expected_workspace: expectedWorkspace,
@@ -405,15 +406,21 @@ export function buildBoundedSchematicReadQuery({
     max_instances: Math.max(1, Math.min(200, Number(maxInstances) || 50)),
     max_nets: Math.max(1, Math.min(200, Number(maxNets) || 50)),
     max_params: Math.max(1, Math.min(50, Number(maxParams) || 12)),
+    include_fingerprint: Boolean(includeFingerprint),
   })
 
   return `def _edactx_l1_schematic():
+    import hashlib
     import json
+    import os
+    import socket
     from keysight.ads.de import app
 
     cfg = json.loads(${JSON.stringify(argsJson)})
     def _emit(payload):
-        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":")))
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
 
     if not bool(de.workspace_is_open()):
         _emit({"ok": False, "reason_code": "no_open_workspace"})
@@ -463,20 +470,25 @@ export function buildBoundedSchematicReadQuery({
         if idx >= max_inst:
             break
         params = {}
+        raw_params = {}
         for pidx, p in enumerate(inst.parameters):
             if pidx >= max_params:
                 break
             val = getattr(p, "display_value", None) or getattr(p, "value", None)
             if val not in (None, ""):
                 params[str(p.name)] = str(val)
+            if cfg["include_fingerprint"]:
+                rv = getattr(p, "value", None)
+                if rv is not None:
+                    raw_params[str(p.name)] = str(rv)
         var_dict = None
         if bool(getattr(inst, "is_var_instance", False)):
             var_dict = {str(k): str(inst.vars[k]) for k in list(inst.vars.keys())[:max_params]}
         conns = []
         for it in inst.inst_terms:
-            tlabel = f"#{it.term_number}" if bool(it.is_numbered) else str(it.term_name)
+            tlabel = f"#{it.term_number}" if bool(getattr(it, "is_numbered", False)) else str(it.term_name)
             conns.append({"term": tlabel, "net": it.net.name if it.net is not None else None})
-        instances.append({
+        inst_entry = {
             "name": str(inst.name),
             "master": f"{inst.library_name}:{inst.cell_name}:{inst.view_name}",
             "is_var": bool(getattr(inst, "is_var_instance", False)),
@@ -485,7 +497,10 @@ export function buildBoundedSchematicReadQuery({
             "params": params,
             "vars": var_dict,
             "connections": conns,
-        })
+        }
+        if cfg["include_fingerprint"]:
+            inst_entry["raw_params"] = raw_params
+        instances.append(inst_entry)
 
     total_nets = len(dsn.nets)
     nets = []
@@ -514,7 +529,7 @@ export function buildBoundedSchematicReadQuery({
     except Exception:
         pass
 
-    _emit({
+    out = {
         "ok": True,
         "workspace": ws_name,
         "design": {"library": lib_name, "cell": cell_name, "view": view_name},
@@ -525,7 +540,16 @@ export function buildBoundedSchematicReadQuery({
         "terms": terms,
         "nets": nets,
         "instances": instances,
-    })
+    }
+    if cfg["include_fingerprint"]:
+        ident = _capture_identity(ws)
+        fp = _compute_schematic_fingerprint(dsn, modified if isinstance(modified, bool) else False)
+        out["workspace_path_sha256"] = ident["workspace_path_sha256"]
+        out["process_pid"] = ident["process_pid"]
+        out["process_host"] = ident["process_host"]
+        out["fingerprint_sha256"] = fp.get("fingerprint_sha256")
+        out["fingerprint_ok"] = bool(fp.get("ok"))
+    _emit(out)
 
 try:
     _edactx_l1_schematic()
@@ -867,9 +891,186 @@ finally:
 `
 }
 
+const PY_SCHEMATIC_STATE_FINGERPRINT_HELPER = `
+    def _capture_identity(ws):
+        ws_resolved = str(ws.path.resolve())
+        ws_path_sha256 = hashlib.sha256(ws_resolved.encode("utf-8")).hexdigest()
+        return {
+            "workspace_name": str(ws.path.name),
+            "workspace_path_sha256": ws_path_sha256,
+            "process_pid": int(os.getpid()),
+            "process_host": str(socket.gethostname()),
+        }
+
+    def _inst_connections(inst):
+        if not hasattr(inst, "inst_terms"):
+            return None
+        conns = []
+        for it in inst.inst_terms:
+            tlabel = f"#{it.term_number}" if bool(getattr(it, "is_numbered", False)) else str(getattr(it, "term_name", ""))
+            net_obj = getattr(it, "net", None)
+            nname = str(getattr(net_obj, "name", None)) if net_obj is not None else None
+            conns.append([tlabel, nname])
+        conns.sort(key=lambda item: (item[0], "" if item[1] is None else item[1]))
+        return conns
+
+    def _inst_identity(inst):
+        conns = _inst_connections(inst)
+        return {
+            "master": f"{getattr(inst, 'library_name', '')}:{getattr(inst, 'cell_name', '')}:{getattr(inst, 'view_name', '')}",
+            "is_var": bool(getattr(inst, "is_var_instance", False)),
+            "is_deactivated": bool(getattr(inst, "is_deactivated", False)),
+            "origin": str(getattr(inst, "origin", "")),
+            "angle": str(getattr(inst, "angle", "")),
+            "mirror": str(getattr(inst, "mirror", "")),
+            "connections": conns,
+        }
+
+    def _compute_schematic_fingerprint(dsn, modified_flag):
+        MAX_INST = 2000
+        MAX_NETS = 5000
+        MAX_TERMS = 1000
+        MAX_SHAPES = 10000
+        MAX_PARAMS = 200
+        try:
+            instances = list(dsn.instances)
+            if len(instances) > MAX_INST:
+                return {"ok": False, "reason_code": "state_fingerprint_incomplete", "detail": "instance_limit_exceeded"}
+            nets = list(dsn.nets)
+            if len(nets) > MAX_NETS:
+                return {"ok": False, "reason_code": "state_fingerprint_incomplete", "detail": "net_limit_exceeded"}
+
+            has_terms = hasattr(dsn, "terms")
+            terms_raw = list(dsn.terms) if has_terms else []
+            if len(terms_raw) > MAX_TERMS:
+                return {"ok": False, "reason_code": "state_fingerprint_incomplete", "detail": "term_limit_exceeded"}
+
+            terms_canon = []
+            for t in terms_raw:
+                tnet = getattr(t, "net", None)
+                terms_canon.append([
+                    str(getattr(t, "name", "")),
+                    getattr(t, "number", None),
+                    str(getattr(t, "term_type", "")),
+                    str(getattr(tnet, "name", None)) if tnet is not None else None,
+                ])
+            terms_canon.sort(key=lambda item: (str(item[1]), item[0]))
+
+            nets_canon = []
+            for n in nets:
+                nets_canon.append([
+                    str(getattr(n, "name", "")),
+                    bool(getattr(n, "is_global", False)),
+                    bool(getattr(n, "is_global_ground", getattr(n, "is_ground", False))),
+                ])
+            nets_canon.sort(key=lambda item: item[0])
+
+            has_inst_terms = len(instances) == 0
+            inst_canon = []
+            inst_identities = {}
+            for inst in instances:
+                iname = str(getattr(inst, "name", ""))
+                ident = _inst_identity(inst)
+                if ident["connections"] is not None:
+                    has_inst_terms = True
+                inst_identities[iname] = ident
+
+                params_list = []
+                pcoll = getattr(inst, "parameters", None)
+                if pcoll is not None:
+                    if hasattr(pcoll, "keys"):
+                        pkeys = [str(k) for k in pcoll.keys()]
+                        if len(pkeys) > MAX_PARAMS:
+                            return {"ok": False, "reason_code": "state_fingerprint_incomplete", "detail": "param_limit_exceeded"}
+                        for pk in sorted(pkeys):
+                            po = pcoll.find(pk) if hasattr(pcoll, "find") else pcoll[pk]
+                            params_list.append([pk, str(po.value)])
+                    else:
+                        for pidx, po in enumerate(pcoll):
+                            if pidx >= MAX_PARAMS:
+                                return {"ok": False, "reason_code": "state_fingerprint_incomplete", "detail": "param_limit_exceeded"}
+                            params_list.append([str(po.name), str(po.value)])
+                        params_list.sort(key=lambda item: item[0])
+
+                vars_list = []
+                if ident["is_var"] and hasattr(inst, "vars") and inst.vars is not None:
+                    vkeys = sorted(str(k) for k in inst.vars.keys())
+                    if len(vkeys) > MAX_PARAMS:
+                        return {"ok": False, "reason_code": "state_fingerprint_incomplete", "detail": "var_limit_exceeded"}
+                    vars_list = [[vk, str(inst.vars[vk])] for vk in vkeys]
+
+                inst_canon.append({
+                    "name": iname,
+                    **ident,
+                    "params": params_list,
+                    "vars": vars_list,
+                })
+            inst_canon.sort(key=lambda item: item["name"])
+
+            shapes_raw = getattr(dsn, "shapes", None)
+            has_shapes = shapes_raw is not None
+            shapes_canon = []
+            if has_shapes:
+                for sidx, sh in enumerate(shapes_raw):
+                    if sidx >= MAX_SHAPES:
+                        return {"ok": False, "reason_code": "state_fingerprint_incomplete", "detail": "shape_limit_exceeded"}
+                    snet = getattr(sh, "net", None)
+                    sbbox = ""
+                    try:
+                        sbbox = str(getattr(sh, "bbox", ""))
+                    except Exception:
+                        sbbox = ""
+                    shapes_canon.append([
+                        type(sh).__name__,
+                        str(getattr(snet, "name", None)) if snet is not None else None,
+                        sbbox,
+                    ])
+                shapes_canon.sort(key=lambda item: (item[0], "" if item[1] is None else item[1], item[2]))
+
+            canonical_doc = {
+                "lcv": [str(dsn.lib_name), str(dsn.cell_name), str(dsn.view_name)],
+                "is_schematic": bool(dsn.is_schematic),
+                "modified": bool(modified_flag),
+                "terms": terms_canon,
+                "nets": nets_canon,
+                "instances": inst_canon,
+                "shapes": shapes_canon,
+            }
+            digest = hashlib.sha256(
+                json.dumps(canonical_doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            ).hexdigest()
+            return {
+                "ok": True,
+                "fingerprint_sha256": digest,
+                "coverage": {
+                    "algorithm": "sha256-canonical-schematic-v1",
+                    "scope": "active_schematic_only",
+                    "incomplete": False,
+                    "has_terms": has_terms,
+                    "has_shapes": has_shapes,
+                    "has_inst_terms": has_inst_terms,
+                    "counts": {
+                        "instances": len(instances),
+                        "nets": len(nets),
+                        "terms": len(terms_raw),
+                        "shapes": len(shapes_canon),
+                    },
+                },
+                "inst_identities": inst_identities,
+                "instance_count": len(instances),
+                "net_count": len(nets),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reason_code": "state_fingerprint_incomplete",
+                "detail": str(exc),
+            }
+`
+
 /**
  * Build a strictly read-only precondition & current-value inspection query for
- * minting a bounded M5 schematic edit or save plan against the live active
+ * minting a bounded M5/M7A schematic edit or save plan against the live active
  * schematic window. Performs ZERO mutations.
  */
 export function buildInspectSchematicEditPlanQuery({
@@ -893,12 +1094,17 @@ export function buildInspectSchematicEditPlanQuery({
   })
 
   return `def _edactx_m5_inspect():
+    import hashlib
     import json
+    import os
+    import socket
     from keysight.ads.de import app
 
     cfg = json.loads(${JSON.stringify(argsJson)})
     def _emit(payload):
-        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":")))
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
 
     if not bool(de.is_pde_app()):
         _emit({"ok": False, "reason_code": "not_gui_app_mode"})
@@ -908,7 +1114,8 @@ export function buildInspectSchematicEditPlanQuery({
         return
 
     ws = de.active_workspace()
-    ws_name = str(ws.path.name)
+    ident = _capture_identity(ws)
+    ws_name = ident["workspace_name"]
     if ws_name != cfg["expected_workspace"]:
         _emit({"ok": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
         return
@@ -935,7 +1142,18 @@ export function buildInspectSchematicEditPlanQuery({
         _emit({"ok": False, "reason_code": "library_is_read_only"})
         return
 
+    modified = bool(ael.call.db_design_is_modified(dsn))
+    fp = _compute_schematic_fingerprint(dsn, modified)
+    if not fp.get("ok"):
+        _emit({
+            "ok": False,
+            "reason_code": fp.get("reason_code", "state_fingerprint_incomplete"),
+            "detail": fp.get("detail", ""),
+        })
+        return
+
     resolved_ops = []
+    target_identities = {}
     for op in cfg["operations"]:
         inst = dsn.find_instance(op["instance"])
         if inst is None:
@@ -961,9 +1179,11 @@ export function buildInspectSchematicEditPlanQuery({
             cur_disp = str(getattr(param_obj, "display_value", None) or cur_val)
             eff_kind = "param"
 
+        inst_id = fp["inst_identities"].get(op["instance"], _inst_identity(inst))
+        target_identities[op["instance"]] = inst_id
         resolved_ops.append({
             "instance": op["instance"],
-            "master": f"{inst.library_name}:{inst.cell_name}:{inst.view_name}",
+            "master": inst_id["master"],
             "kind": eff_kind,
             "parameter": pname,
             "current_value": cur_val,
@@ -971,15 +1191,20 @@ export function buildInspectSchematicEditPlanQuery({
             "proposed_value": op["proposed_value"],
         })
 
-    modified = bool(ael.call.db_design_is_modified(dsn))
     _emit({
         "ok": True,
         "workspace": ws_name,
         "design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
         "preconditions": {
-            "instance_count": len(dsn.instances),
-            "net_count": len(dsn.nets),
+            "instance_count": fp["instance_count"],
+            "net_count": fp["net_count"],
             "modified_before": modified,
+            "fingerprint_sha256": fp["fingerprint_sha256"],
+            "fingerprint_coverage": fp["coverage"],
+            "workspace_path_sha256": ident["workspace_path_sha256"],
+            "process_pid": ident["process_pid"],
+            "process_host": ident["process_host"],
+            "target_identities": target_identities,
         },
         "operations": resolved_ops,
     })
@@ -993,15 +1218,18 @@ finally:
 
 /**
  * Build the revalidated, atomic `db.Transaction` execution + read-back query
- * for an explicitly approved single-use M5 schematic plan.
+ * for an explicitly approved single-use M5/M7A schematic plan.
  *
  * Fails closed without mutating if:
- * - workspace, active window, or active LCV changed since the plan was created
- * - instance/net counts changed since the plan was created
- * - any target parameter's live `value` no longer matches `current_value`
+ * - process PID, host, workspace name, or canonical workspace path hash changed
+ * - active window or active LCV changed since the plan was created
+ * - instance/net counts, dirty state, target identity (master/deactivated/
+ *   pose/connectivity), target parameter/VAR values, or canonical schematic
+ *   fingerprint changed since the plan was created
+ * - schematic state fingerprint cannot be captured completely
  * Rolls back automatically via `db.Transaction` on any assignment exception,
- * refreshes GUI annotations, reads back actual post-edit values, and saves ONLY
- * when `includeSave === true`.
+ * refreshes GUI annotations, saves ONLY when `includeSave === true`, and reports
+ * partial/failed_no_change/applied outcomes distinctly.
  */
 export function buildApplyApprovedSchematicPlanQuery({
   expectedWorkspace,
@@ -1021,9 +1249,15 @@ export function buildApplyApprovedSchematicPlanQuery({
       instance_count: Number(preconditions.instance_count),
       net_count: Number(preconditions.net_count),
       modified_before: Boolean(preconditions.modified_before),
+      fingerprint_sha256: preconditions.fingerprint_sha256 ? String(preconditions.fingerprint_sha256) : null,
+      workspace_path_sha256: preconditions.workspace_path_sha256 ? String(preconditions.workspace_path_sha256) : null,
+      process_pid: preconditions.process_pid !== undefined && preconditions.process_pid !== null ? Number(preconditions.process_pid) : null,
+      process_host: preconditions.process_host ? String(preconditions.process_host) : null,
+      target_identities: preconditions.target_identities && typeof preconditions.target_identities === 'object' ? preconditions.target_identities : {},
     },
     operations: operations.map((op) => ({
       instance: String(op.instance),
+      master: op.master ? String(op.master) : '',
       kind: op.kind === 'var' ? 'var' : 'param',
       parameter: String(op.parameter),
       current_value: String(op.current_value),
@@ -1033,71 +1267,160 @@ export function buildApplyApprovedSchematicPlanQuery({
   })
 
   return `def _edactx_m5_apply():
+    import hashlib
     import json
+    import os
+    import socket
     from keysight.ads.de import app
 
     cfg = json.loads(${JSON.stringify(argsJson)})
     def _emit(payload):
-        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":")))
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
 
     if not bool(de.is_pde_app()):
-        _emit({"ok": False, "mutated": False, "reason_code": "not_gui_app_mode"})
+        _emit({"ok": False, "outcome": "failed_no_change", "mutated": False, "saved": False, "reason_code": "not_gui_app_mode"})
         return
     if not bool(de.workspace_is_open()):
-        _emit({"ok": False, "mutated": False, "reason_code": "no_open_workspace"})
+        _emit({"ok": False, "outcome": "failed_no_change", "mutated": False, "saved": False, "reason_code": "no_open_workspace"})
         return
 
     ws = de.active_workspace()
-    ws_name = str(ws.path.name)
+    ident = _capture_identity(ws)
+    ws_name = ident["workspace_name"]
+    pre = cfg["preconditions"]
+
+    if not pre.get("fingerprint_sha256") or not pre.get("workspace_path_sha256"):
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "missing_required_preconditions"})
+        return
+
+    if pre.get("process_pid") is not None and ident["process_pid"] != pre["process_pid"]:
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "process_pid_changed_since_plan"})
+        return
+    if pre.get("process_host") is not None and ident["process_host"] != pre["process_host"]:
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "process_host_changed_since_plan"})
+        return
+
     if ws_name != cfg["expected_workspace"]:
-        _emit({"ok": False, "mutated": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+    if ident["workspace_path_sha256"] != pre["workspace_path_sha256"]:
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "workspace_path_changed_since_plan"})
         return
 
     win = app.current_window()
     if win is None or not bool(win.is_valid()) or not bool(app.is_design_window(win)):
-        _emit({"ok": False, "mutated": False, "reason_code": "active_window_changed_since_plan"})
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "active_window_changed_since_plan"})
         return
 
     dsn = app.get_design_in_uu_from_window(win)
     if (dsn.lib_name != cfg["library"] or dsn.cell_name != cfg["cell"] or dsn.view_name != cfg["view"]):
         _emit({
             "ok": False,
+            "outcome": "invalidated",
             "mutated": False,
+            "saved": False,
             "reason_code": "active_design_changed_since_plan",
             "observed_design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
         })
         return
 
     if not bool(dsn.is_schematic):
-        _emit({"ok": False, "mutated": False, "reason_code": "not_schematic_view"})
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "not_schematic_view"})
         return
 
-    pre = cfg["preconditions"]
-    if len(dsn.instances) != pre["instance_count"] or len(dsn.nets) != pre["net_count"]:
+    if bool(de.library_is_read_only(dsn.lib_name)):
+        _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "library_is_read_only"})
+        return
+
+    modified_now = bool(ael.call.db_design_is_modified(dsn))
+    fp_now = _compute_schematic_fingerprint(dsn, modified_now)
+    if not fp_now.get("ok"):
         _emit({
             "ok": False,
+            "outcome": "invalidated",
             "mutated": False,
+            "saved": False,
+            "reason_code": fp_now.get("reason_code", "state_fingerprint_incomplete"),
+            "detail": fp_now.get("detail", ""),
+        })
+        return
+
+    if fp_now["instance_count"] != pre["instance_count"] or fp_now["net_count"] != pre["net_count"]:
+        _emit({
+            "ok": False,
+            "outcome": "invalidated",
+            "mutated": False,
+            "saved": False,
             "reason_code": "design_topology_changed_since_plan",
         })
         return
 
-    # Pre-flight exact value revalidation BEFORE opening mutation transaction
+    # Pre-flight target identity, connectivity, and exact value revalidation BEFORE opening mutation transaction
     resolved_targets = []
+    target_identities = pre.get("target_identities") or {}
     for op in cfg["operations"]:
         inst = dsn.find_instance(op["instance"])
         if inst is None:
-            _emit({"ok": False, "mutated": False, "reason_code": "instance_missing_at_apply", "instance": op["instance"]})
+            _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "instance_missing_at_apply", "instance": op["instance"]})
             return
+
+        live_ident = fp_now["inst_identities"].get(op["instance"], _inst_identity(inst))
+        expected_ident = target_identities.get(op["instance"])
+        expected_master = (expected_ident or {}).get("master") or op.get("master") or ""
+        if expected_master and live_ident["master"] != expected_master:
+            _emit({
+                "ok": False,
+                "outcome": "invalidated",
+                "mutated": False,
+                "saved": False,
+                "reason_code": "target_instance_replaced_since_plan",
+                "instance": op["instance"],
+                "expected_master": expected_master,
+                "observed_master": live_ident["master"],
+            })
+            return
+        if expected_ident is not None:
+            if (
+                bool(live_ident.get("is_var")) != bool(expected_ident.get("is_var"))
+                or bool(live_ident.get("is_deactivated")) != bool(expected_ident.get("is_deactivated"))
+                or live_ident.get("origin") != expected_ident.get("origin")
+                or live_ident.get("angle") != expected_ident.get("angle")
+                or live_ident.get("mirror") != expected_ident.get("mirror")
+            ):
+                _emit({
+                    "ok": False,
+                    "outcome": "invalidated",
+                    "mutated": False,
+                    "saved": False,
+                    "reason_code": "target_instance_replaced_since_plan",
+                    "instance": op["instance"],
+                })
+                return
+            if expected_ident.get("connections") is not None and live_ident.get("connections") != expected_ident.get("connections"):
+                _emit({
+                    "ok": False,
+                    "outcome": "invalidated",
+                    "mutated": False,
+                    "saved": False,
+                    "reason_code": "target_connectivity_changed_since_plan",
+                    "instance": op["instance"],
+                })
+                return
+
         pname = op["parameter"]
         if op["kind"] == "var":
             if pname not in inst.vars:
-                _emit({"ok": False, "mutated": False, "reason_code": "var_missing_at_apply", "instance": op["instance"], "parameter": pname})
+                _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "var_missing_at_apply", "instance": op["instance"], "parameter": pname})
                 return
             live_val = str(inst.vars[pname])
             if live_val != op["current_value"]:
                 _emit({
                     "ok": False,
+                    "outcome": "invalidated",
                     "mutated": False,
+                    "saved": False,
                     "reason_code": "target_parameter_changed_since_plan",
                     "instance": op["instance"],
                     "parameter": pname,
@@ -1109,13 +1432,15 @@ export function buildApplyApprovedSchematicPlanQuery({
         else:
             param_obj = inst.parameters.find(pname) if hasattr(inst.parameters, "find") else (inst.parameters[pname] if pname in inst.parameters.keys() else None)
             if param_obj is None:
-                _emit({"ok": False, "mutated": False, "reason_code": "parameter_missing_at_apply", "instance": op["instance"], "parameter": pname})
+                _emit({"ok": False, "outcome": "invalidated", "mutated": False, "saved": False, "reason_code": "parameter_missing_at_apply", "instance": op["instance"], "parameter": pname})
                 return
             live_val = str(param_obj.value)
             if live_val != op["current_value"]:
                 _emit({
                     "ok": False,
+                    "outcome": "invalidated",
                     "mutated": False,
+                    "saved": False,
                     "reason_code": "target_parameter_changed_since_plan",
                     "instance": op["instance"],
                     "parameter": pname,
@@ -1125,6 +1450,29 @@ export function buildApplyApprovedSchematicPlanQuery({
                 return
             resolved_targets.append((inst, param_obj, op))
 
+    if modified_now != bool(pre["modified_before"]):
+        _emit({
+            "ok": False,
+            "outcome": "invalidated",
+            "mutated": False,
+            "saved": False,
+            "reason_code": "design_dirty_state_changed_since_plan",
+            "expected_modified": bool(pre["modified_before"]),
+            "observed_modified": modified_now,
+        })
+        return
+
+    if fp_now["fingerprint_sha256"] != pre["fingerprint_sha256"]:
+        _emit({
+            "ok": False,
+            "outcome": "invalidated",
+            "mutated": False,
+            "saved": False,
+            "reason_code": "design_state_changed_since_plan",
+        })
+        return
+
+    committed = False
     if len(resolved_targets) > 0:
         _db = globals().get("db")
         if _db is None:
@@ -1148,57 +1496,135 @@ export function buildApplyApprovedSchematicPlanQuery({
                         inst_obj.update_item_annotation()
 
                 txn.commit()
+                committed = True
         except Exception as exc:
             _emit({
                 "ok": False,
+                "outcome": "failed_no_change",
                 "mutated": False,
+                "saved": False,
                 "rolled_back": True,
                 "reason_code": "transaction_rolled_back",
                 "error": str(exc),
             })
             return
 
+    def _read_back_ops():
+        rb = []
+        all_ok = True
+        for op in cfg["operations"]:
+            inst = dsn.find_instance(op["instance"])
+            if inst is None:
+                all_ok = False
+                rb.append({
+                    "instance": op["instance"],
+                    "kind": op["kind"],
+                    "parameter": op["parameter"],
+                    "before_value": op["current_value"],
+                    "proposed_value": op["proposed_value"],
+                    "after_value": None,
+                    "after_display": None,
+                    "verified_exact_match": False,
+                })
+                continue
+            pname = op["parameter"]
+            if op["kind"] == "var":
+                after_val = str(inst.vars[pname])
+                after_disp = after_val
+            else:
+                p_after = inst.parameters.find(pname) if hasattr(inst.parameters, "find") else inst.parameters[pname]
+                after_val = str(p_after.value)
+                after_disp = str(getattr(p_after, "display_value", None) or after_val)
+            matched = (after_val == op["proposed_value"])
+            if not matched:
+                all_ok = False
+            rb.append({
+                "instance": op["instance"],
+                "kind": op["kind"],
+                "parameter": pname,
+                "before_value": op["current_value"],
+                "proposed_value": op["proposed_value"],
+                "after_value": after_val,
+                "after_display": after_disp,
+                "verified_exact_match": matched,
+            })
+        return rb, all_ok
+
     saved = False
     if cfg["include_save"]:
-        dsn.save_design()
-        saved = True
+        try:
+            dsn.save_design()
+            saved = True
+        except Exception as exc:
+            rb_partial = []
+            try:
+                rb_partial, _ = _read_back_ops()
+            except Exception:
+                rb_partial = []
+            mod_after = None
+            try:
+                mod_after = bool(ael.call.db_design_is_modified(dsn))
+            except Exception:
+                pass
+            _emit({
+                "ok": False,
+                "outcome": "partial" if committed else "failed_no_change",
+                "mutated": committed,
+                "saved": False,
+                "modified": mod_after,
+                "reason_code": "save_failed_after_commit" if committed else "save_failed",
+                "error": str(exc),
+                "changes": rb_partial,
+            })
+            return
 
-    # Mandatory read-back verification from live ADS design database
-    read_back = []
-    all_verified = True
-    for op in cfg["operations"]:
-        inst = dsn.find_instance(op["instance"])
-        pname = op["parameter"]
-        if op["kind"] == "var":
-            after_val = str(inst.vars[pname])
-            after_disp = after_val
-        else:
-            p_after = inst.parameters.find(pname) if hasattr(inst.parameters, "find") else inst.parameters[pname]
-            after_val = str(p_after.value)
-            after_disp = str(getattr(p_after, "display_value", None) or after_val)
-        matched = (after_val == op["proposed_value"])
-        if not matched:
-            all_verified = False
-        read_back.append({
-            "instance": op["instance"],
-            "kind": op["kind"],
-            "parameter": pname,
-            "before_value": op["current_value"],
-            "proposed_value": op["proposed_value"],
-            "after_value": after_val,
-            "after_display": after_disp,
-            "verified_exact_match": matched,
+    try:
+        read_back, all_verified = _read_back_ops()
+    except Exception as exc:
+        mod_after = None
+        try:
+            mod_after = bool(ael.call.db_design_is_modified(dsn))
+        except Exception:
+            pass
+        _emit({
+            "ok": False,
+            "outcome": "partial",
+            "mutated": committed,
+            "saved": saved,
+            "modified": mod_after,
+            "read_back_verified": False,
+            "reason_code": "read_back_failed_after_commit",
+            "error": str(exc),
         })
+        return
 
     modified_after = bool(ael.call.db_design_is_modified(dsn))
+    if not all_verified:
+        _emit({
+            "ok": False,
+            "outcome": "partial",
+            "mutated": committed,
+            "saved": saved,
+            "modified": modified_after,
+            "read_back_verified": False,
+            "reason_code": "read_back_mismatch",
+            "workspace": ws_name,
+            "design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+            "changes": read_back,
+        })
+        return
+
+    fp_post = _compute_schematic_fingerprint(dsn, modified_after)
     _emit({
         "ok": True,
-        "mutated": len(resolved_targets) > 0,
+        "outcome": "applied",
+        "mutated": committed,
         "saved": saved,
         "modified": modified_after,
-        "read_back_verified": all_verified,
+        "read_back_verified": True,
         "workspace": ws_name,
         "design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+        "post_fingerprint_sha256": fp_post.get("fingerprint_sha256") if fp_post.get("ok") else None,
         "changes": read_back,
     })
 

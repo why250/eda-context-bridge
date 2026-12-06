@@ -1,6 +1,6 @@
 # ADS / DSH capability ledger
 
-Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-rc.5`) verification across M0–M5 ([M0 ADS](reports/M0-ads-live-context.md), [M0 DSH](reports/M0-dsh-seam.md), [M1](reports/M1-ads-provider-context-core.md), [M2/M3](reports/M3-context-panel-and-real-dsh.md), [M4](reports/M4-layout-context-and-inspection.md), [M5](reports/M5-approved-action-round-trip.md)).
+Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-rc.5` and `0.2.2-rc.5`) verification across M0–M7A ([M0 ADS](reports/M0-ads-live-context.md), [M0 DSH](reports/M0-dsh-seam.md), [M1](reports/M1-ads-provider-context-core.md), [M2/M3](reports/M3-context-panel-and-real-dsh.md), [M4](reports/M4-layout-context-and-inspection.md), [M5](reports/M5-approved-action-round-trip.md), [M6](reports/M6-dds-context-and-inspection.md), [M7A](reports/M7A-approved-execution-hardening.md)).
 
 | Capability | Status | Evidence / verified API |
 |---|---|---|
@@ -25,15 +25,15 @@ Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-r
 | Active DDS result display detection & live/saved reading (M6) | **VERIFIED (live ADS 2027 GUI + `hpeesofdds` + DSH 0.2.1-rc.5)** | `hpeesofdds` runs as a separate sibling process under `hpeesofemx` (`_dds_app` is absent in `hpeesofde`); bridged officially via `de.app.dds.exec_python()` (`ael.call.de_call_dds_ael_function("python_exec_and_eval", ...)`), guarded by `/proc` sibling `hpeesofdds` check so closed DDS is never spawned. Focus distinguished via X11 `_NET_ACTIVE_WINDOW` + `dds.app.get_pyside_main_window(w).winId()` vs `de` `QApplication.topLevelWidgets()`. Live open `.dds` pages/plots/traces/markers/equations/listings read via `dds.get_dds_files()` (`provenance: "live_dds"`); closed `.dds` read via `dds.open_dds_file()` + `dds.close_dds_file()` (`provenance: "saved_dds"`). Verified end-to-end in real DSH `0.2.1-rc.5` `headless` and `web` profiles. Note: `python_exec_and_eval` uses separate `globals`/`locals` dicts, so helper functions must be nested inside the invoked function. |
 | Bounded DDS derived-expression & `.ds` dataset numerical reading (M6) | **VERIFIED (live ADS 2027 GUI)** | `Trace.variable` / `Equation.variable` (`IndexedVariableBlock` or scalar) and `keysight.ads.dataset.open(path)` varblocks expose `.to_dataframe().reset_index()` with real (`float64`) and complex (`complex128`) columns; column-indexed access (`df[col].iloc[r]`) avoids pandas mixed-dtype row upcasting to `complex128` ([M6 report](reports/M6-dds-context-and-inspection.md)). |
 
-## M7 planned probes and gates
+## M7 probes and gates
 
-These are NOT RUN; the M0–M6 evidence above remains historical, scoped to its tested deployment.
+M7A is verified within its tested DSH/ADS scope; M7B–M7D remain **NOT RUN**.
 
-| Capability | Status | Evidence required |
+| Capability | Status | Evidence required / observed |
 |---|---|---|
-| Plan-bound approval and fail-closed action profile | NOT RUN | M7A regression and actual DSH profile inventory/dispatch tests |
-| Relevant topology/target/state fingerprint, including save-only plan | NOT RUN | Same-count rewiring/replacement and changed state tests |
-| Deterministic dispatch and unknown-outcome reconciliation | NOT RUN | No duplicate side effects, fault injection and live read-back |
+| Plan-bound approval and fail-closed action profile (M7A) | **VERIFIED (live ADS + DSH `0.2.1-rc.5` / `0.2.2-rc.5`)** | Restricted `approved-only` overlay + monotonic `ctx.tools.guard` blocks shell/file/PTY/PTC/workflow/subagent/direct-MCP routes; degrades to `read-only` if `ctx.tools.guard` absent; Web `connection.admit` + same-origin + session-ownership + `403 programmatic_approval_disabled`; `tools/result` sync verified on both `0.2.1-rc.5` message denials and `0.2.2-rc.5` `ApprovalError` codes ([M7A report](reports/M7A-approved-execution-hardening.md)) |
+| Relevant topology/target/state fingerprint, including save-only plan (M7A) | **VERIFIED (live ADS + synthetic harness)** | `sha256-canonical-schematic-v1` + `workspace_path_sha256`/PID/host bound in propose/apply/save-only plans with `state_fingerprint_incomplete` cap guard; same-count rewiring/replacement/pose proven in Python/Node suite and non-target `VAR` drift caught live (`design_state_changed_since_plan`, `mutated: false`) ([M7A report](reports/M7A-approved-execution-hardening.md)) |
+| Deterministic dispatch and unknown-outcome reconciliation (M7A) | **VERIFIED (fault-injected + live DSH)** | Batch-vs-single `ctx.tools.execute` probe restricted to `list_sessions` with zero post-dispatch fallback; `executing`/`applied`/`rejected`/`invalidated`/`expired`/`failed_no_change`/`partial`/`unknown` outcomes; post-`unknown` mutation lock cleared only by independent read-only schematic reconciliation ([M7A report](reports/M7A-approved-execution-hardening.md)) |
 | Dataset source and input revision association | NOT RUN | Authoritative metadata or project-owned run receipt with explicit coverage |
 | Exact bounded numerical metrics by sweep condition | NOT RUN | Known analytical/numerical fixture and real ADS result comparison |
 | Native simulation start, completion, dataset identification | NOT RUN | Installed ADS API documentation and disposable real run |

@@ -1,0 +1,42 @@
+# Restricted action-enabled DSH overlay template for `dsh-eda-context` (M7A).
+# Copy to `.local/eda-context.overlay.yml` (gitignored) and substitute:
+#   - `<REPO_ROOT>`: absolute path to this `eda-context-bridge` checkout
+#   - `<ADS_PID>`: running ADS 2027 GUI PID from `list_sessions`
+#   - `<ADS_SERVER>`: server key in `<workspace>/.mcp.json`
+#
+# In `actionMode: 'approved-only'` (the default when the host provides
+# `tools/pre-execute` and monotonic `ctx.tools.guard`), `dsh-eda-context`
+# unconditionally denies shell, file-mutation, PTY, PTC (`run_code`), workflow,
+# subagent, plugin-manager, and direct `mcp__*` mutation routes, holding every
+# ADS schematic edit or save behind a plan-bound native DSH approval prompt.
+# To run strictly read-only while keeping normal DSH tools enabled, set
+# `actionMode: 'read-only'`.
+#
+# For headless/base compositions, the patch entries below also disable host-plane
+# unmediated shell/file/workflow/subagent/PTC tool rows at boot:
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-executor-ptc
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+
+- insert:
+    - id: eda-context
+      name: '<REPO_ROOT>/src/dsh-eda-context/index.mjs'
+      config:
+        serverName: '<ADS_SERVER>'
+        sessionId: '<ADS_PID>'
+        actionMode: 'approved-only'
+        timeoutMs: 8000
+        planTtlMs: 300000

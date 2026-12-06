@@ -28,18 +28,18 @@ import {
   EditPlanStore,
   MAX_PLAN_OPERATIONS,
 } from './plan-store.mjs'
-import { registerReadOnlyGate } from './safety-gate.mjs'
+import { registerSafetyGate } from './safety-gate.mjs'
 import { defineReadTool } from './tool-helper.mjs'
 import { registerWebRoutes } from './web-routes.mjs'
 
 export const name = 'dsh-eda-context'
 // Base services shared across both `headless` and `web` profiles; optional
-// `workspaceRegistry` and `webServer` are queried via `ctx.get(...)` so Cordis's
-// service proxy never throws in `headless` embeds.
+// `workspaceRegistry`, `webServer`, `connection`, and `agents` are queried via
+// `ctx.get(...)` so Cordis's service proxy never throws in `headless` embeds.
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit user approval, revalidates live state, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit native user approval, revalidates live state/fingerprint, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design. If an approved execution returns outcome "unknown" or "partial", do not retry blindly — first inspect the affected schematic via ads_read_active_schematic or ads_read_schematic to reconcile actual live state.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -56,10 +56,26 @@ function optionalService(ctx, serviceName) {
 
 export function createEdaContextController(ctx, pluginConfig = {}) {
   const internalCallIds = new Set()
-  const planStore = new EditPlanStore()
+  const planStore = new EditPlanStore({
+    nowFn: pluginConfig.nowFn,
+    defaultTtlMs: pluginConfig.planTtlMs,
+  })
   const stdioPool = new ProjectMcpClientPool()
   const sessionStates = new Map()
   let activePromptSessionKey = DEFAULT_SESSION_KEY
+
+  const hasHostGateSupport =
+    typeof ctx?.on === 'function' && typeof ctx?.tools?.guard === 'function'
+
+  function computeEffectiveActionProfile(requestedMode = pluginConfig.actionMode ?? 'approved-only') {
+    if (!hasHostGateSupport) {
+      return { actionMode: 'read-only', reason: 'host_monotonic_guard_unavailable' }
+    }
+    if (requestedMode === 'read-only') {
+      return { actionMode: 'read-only', reason: 'configured_read_only' }
+    }
+    return { actionMode: 'approved-only', reason: 'verified_guard_and_pre_execute' }
+  }
 
   function workspaceForSession(sessionKey) {
     const wsReg = optionalService(ctx, 'workspaceRegistry')
@@ -83,6 +99,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           }
         } catch {}
       }
+      const initialProfile = computeEffectiveActionProfile()
       state = {
         enabled: initialEnabled,
         turn: 0,
@@ -90,8 +107,12 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         contextText: '',
         provider: null,
         providerKey: null,
+        bindingKey: null,
         boundServer: null,
         boundSessionId: null,
+        lastObservedAdsSessionId: null,
+        actionMode: initialProfile.actionMode,
+        actionEnforceabilityReason: initialProfile.reason,
       }
       sessionStates.set(sessionKey, state)
     }
@@ -101,22 +122,33 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   function resolveProviderForSession(sessionKey) {
     const wsPath = workspaceForSession(sessionKey)
     const cfg = resolveProjectBindingConfig(wsPath, pluginConfig)
+    const state = getOrInitSessionState(sessionKey)
     if (!cfg.ok) {
+      planStore.invalidatePendingForSession(sessionKey, null)
       return { ok: false, reasonCode: cfg.reasonCode }
     }
 
-    const state = getOrInitSessionState(sessionKey)
+    const nextBindingKey = JSON.stringify(cfg.binding)
+    if (state.bindingKey !== null && state.bindingKey !== nextBindingKey) {
+      planStore.invalidatePendingForSession(sessionKey, null)
+    }
+    state.bindingKey = nextBindingKey
     state.boundServer = cfg.binding.serverName
     state.boundSessionId = cfg.binding.sessionId
 
+    const profile = computeEffectiveActionProfile(cfg.actionMode)
+    state.actionMode = profile.actionMode
+    state.actionEnforceabilityReason = profile.reason
+
     if (!cfg.enabled) {
+      planStore.invalidatePendingForSession(sessionKey, null)
       return { ok: true, disabledByConfig: true }
     }
 
     const serverName = cfg.binding.serverName
     const useDshHost = Boolean(ctx?.tools?.get?.(`mcp__${serverName}__list_sessions`))
     const modeTag = useDshHost ? 'dsh-host' : `stdio:${cfg.mcpConfigPath}`
-    const cacheKey = `${modeTag}::${JSON.stringify(cfg.binding)}::${cfg.timeoutMs}`
+    const cacheKey = `${modeTag}::${nextBindingKey}::${cfg.timeoutMs}`
 
     if (!state.provider || state.providerKey !== cacheKey) {
       let mcpCaller
@@ -138,7 +170,21 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       state.providerKey = cacheKey
     }
 
-    return { ok: true, disabledByConfig: false, provider: state.provider }
+    return { ok: true, disabledByConfig: false, provider: state.provider, bindingKey: nextBindingKey }
+  }
+
+  function getBindingKeyForSession(sessionKey = DEFAULT_SESSION_KEY) {
+    const wsPath = workspaceForSession(sessionKey)
+    const cfg = resolveProjectBindingConfig(wsPath, pluginConfig)
+    if (!cfg.ok) return null
+    return JSON.stringify(cfg.binding)
+  }
+
+  function getEffectiveActionMode(sessionKey = DEFAULT_SESSION_KEY) {
+    const wsPath = workspaceForSession(sessionKey)
+    const cfg = resolveProjectBindingConfig(wsPath, pluginConfig)
+    const requested = cfg.ok ? cfg.actionMode : (pluginConfig.actionMode ?? 'approved-only')
+    return computeEffectiveActionProfile(requested).actionMode
   }
 
   async function captureIntoSessionState(sessionKey, { turn, signal } = {}) {
@@ -150,6 +196,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     if (!state.enabled) {
       state.turnSnapshot = null
       state.contextText = ''
+      planStore.invalidatePendingForSession(sessionKey, null)
       return null
     }
 
@@ -161,12 +208,14 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       })
       state.turnSnapshot = errSnap
       state.contextText = formatSnapshotForContext(errSnap)
+      planStore.invalidatePendingForSession(sessionKey, null)
       return errSnap
     }
 
     if (resolved.disabledByConfig) {
       state.turnSnapshot = null
       state.contextText = ''
+      planStore.invalidatePendingForSession(sessionKey, null)
       return null
     }
 
@@ -175,10 +224,17 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     if (!state.enabled) {
       state.turnSnapshot = null
       state.contextText = ''
+      planStore.invalidatePendingForSession(sessionKey, null)
       return null
     }
     state.turnSnapshot = snap
     state.contextText = formatSnapshotForContext(snap)
+    if (snap.session_id) {
+      if (state.lastObservedAdsSessionId !== null && state.lastObservedAdsSessionId !== snap.session_id) {
+        planStore.invalidatePendingForSession(sessionKey, null)
+      }
+      state.lastObservedAdsSessionId = snap.session_id
+    }
     planStore.invalidatePendingForSession(
       sessionKey,
       snap.status === 'connected' ? snap.active_design : null
@@ -232,17 +288,23 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       if (cfg.ok) {
         s.boundServer = cfg.binding.serverName
         s.boundSessionId = cfg.binding.sessionId
+        const profile = computeEffectiveActionProfile(cfg.actionMode)
+        s.actionMode = profile.actionMode
+        s.actionEnforceabilityReason = profile.reason
       }
     }
     return {
       sessionId: sessionKey,
       enabled: s.enabled,
       turn: s.turn,
+      actionMode: s.actionMode,
+      actionEnforceabilityReason: s.actionEnforceabilityReason,
       boundServer: s.boundServer,
       boundSessionId: s.boundSessionId,
       snapshot: s.enabled ? s.turnSnapshot : null,
       contextText: s.enabled ? s.contextText : '',
       pendingPlan: s.enabled ? planStore.getPendingForSession(sessionKey) : null,
+      unresolvedOutcome: s.enabled ? planStore.getUnresolvedOutcome(sessionKey) : null,
     }
   }
 
@@ -265,18 +327,22 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     const statusTool = defineReadTool({
       name: 'ads_context_status',
       description:
-        'Return the L0 focus snapshot captured at the start of the current user turn (bound ADS session, workspace, active_design, selection, modified flag, and status) without querying or mutating ADS.',
+        'Return the L0 focus snapshot captured at the start of the current user turn (bound ADS session, workspace, active_design, selection, modified flag, action mode, unresolved reconciliation state, and status) without querying or mutating ADS.',
       parameters: {},
       async execute(_args, exec) {
         const key = sessionKeyFromAgent(exec?.agent)
         const state = getOrInitSessionState(key)
+        const effectiveMode = getEffectiveActionMode(key)
         if (!state.enabled) {
-          return { ok: true, enabled: false, snapshot: null }
+          return { ok: true, enabled: false, action_mode: effectiveMode, snapshot: null }
         }
         return {
           ok: true,
           enabled: true,
           turn: state.turn,
+          action_mode: effectiveMode,
+          action_enforceability_reason: state.actionEnforceabilityReason,
+          unresolved_outcome: planStore.getUnresolvedOutcome(key),
           snapshot: state.turnSnapshot,
         }
       },
@@ -323,19 +389,30 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
 
+        const unresolved = planStore.getUnresolvedOutcome(key)
+        const needsReconcile = Boolean(
+          unresolved &&
+          unresolved.design.library === snap.active_design.library &&
+          unresolved.design.cell === snap.active_design.cell &&
+          unresolved.design.view === snap.active_design.view
+        )
+
         const result = await resolved.provider.readSchematicContents({
           library: snap.active_design.library,
           cell: snap.active_design.cell,
           view: snap.active_design.view,
           expectedWorkspace: snap.workspace,
-          maxInstances: args.max_instances ?? 50,
+          maxInstances: needsReconcile ? Math.max(args.max_instances ?? 50, 200) : (args.max_instances ?? 50),
           maxNets: args.max_nets ?? 50,
-          maxParams: args.max_params ?? 12,
+          maxParams: needsReconcile ? Math.max(args.max_params ?? 12, 50) : (args.max_params ?? 12),
+          includeFingerprint: needsReconcile,
           signal: exec?.signal,
         })
+        const reconciliation = needsReconcile ? planStore.reconcileFromSchematicRead(key, result) : null
         return {
           ...result,
           active_design_referent: snap.active_design,
+          ...(reconciliation ? { reconciliation } : {}),
         }
       },
     })
@@ -383,20 +460,32 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
 
-        const expectedWs = state.turnSnapshot?.workspace ?? null
+        const viewName = args.view ?? 'schematic'
+        const unresolved = planStore.getUnresolvedOutcome(key)
+        const needsReconcile = Boolean(
+          unresolved &&
+          unresolved.design.library === args.library &&
+          unresolved.design.cell === args.cell &&
+          unresolved.design.view === viewName
+        )
+
+        const expectedWs = state.turnSnapshot?.workspace ?? unresolved?.workspace ?? null
         const result = await resolved.provider.readSchematicContents({
           library: args.library,
           cell: args.cell,
-          view: args.view ?? 'schematic',
+          view: viewName,
           expectedWorkspace: expectedWs,
-          maxInstances: args.max_instances ?? 50,
+          maxInstances: needsReconcile ? Math.max(args.max_instances ?? 50, 200) : (args.max_instances ?? 50),
           maxNets: args.max_nets ?? 50,
-          maxParams: args.max_params ?? 12,
+          maxParams: needsReconcile ? Math.max(args.max_params ?? 12, 50) : (args.max_params ?? 12),
+          includeFingerprint: needsReconcile,
           signal: exec?.signal,
         })
+        const reconciliation = needsReconcile ? planStore.reconcileFromSchematicRead(key, result) : null
         return {
           ...result,
           active_design_unchanged: state.turnSnapshot?.active_design ?? null,
+          ...(reconciliation ? { reconciliation } : {}),
         }
       },
     })
@@ -575,7 +664,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     const proposeEditsTool = defineReadTool({
       name: 'ads_propose_schematic_edits',
       description:
-        'Read-only M5 preview step: verify the active schematic in ADS, read live current values and preconditions for 1..16 proposed instance parameter or VAR edits, and mint a single-use plan_id without mutating ADS. Saving defaults to false unless explicitly requested.',
+        'Read-only M5/M7A preview step: verify the active schematic in ADS, read live current values, target identities, and canonical state fingerprint for 1..16 proposed instance parameter or VAR edits, and mint a single-use plan_id without mutating ADS. Saving defaults to false unless explicitly requested.',
       parameters: {
         edits_json: {
           type: 'string',
@@ -596,12 +685,30 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         const key = sessionKeyFromAgent(exec?.agent)
         const state = getOrInitSessionState(key)
         if (!state.enabled) {
-          return { ok: false, reason_code: 'context_capture_disabled' }
+          return { ok: false, mutated: false, reason_code: 'context_capture_disabled' }
+        }
+        if (getEffectiveActionMode(key) !== 'approved-only') {
+          return {
+            ok: false,
+            mutated: false,
+            reason_code: 'action_mode_read_only',
+            detail: state.actionEnforceabilityReason,
+          }
+        }
+        const unresolved = planStore.getUnresolvedOutcome(key)
+        if (unresolved) {
+          return {
+            ok: false,
+            mutated: false,
+            reason_code: 'unresolved_outcome_reconciliation_required',
+            unresolved_outcome: unresolved,
+          }
         }
         const snap = state.turnSnapshot
         if (!snap || snap.status !== 'connected' || !snap.active_design) {
           return {
             ok: false,
+            mutated: false,
             reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
           }
         }
@@ -610,15 +717,17 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         try {
           parsedEdits = JSON.parse(args.edits_json)
         } catch {
-          return { ok: false, reason_code: 'invalid_edits_json' }
+          return { ok: false, mutated: false, reason_code: 'invalid_edits_json' }
         }
         if (!Array.isArray(parsedEdits) || parsedEdits.length === 0 || parsedEdits.length > MAX_PLAN_OPERATIONS) {
           return {
             ok: false,
+            mutated: false,
             reason_code: 'invalid_edits_count',
             error: `edits_json must be a JSON array of 1..${MAX_PLAN_OPERATIONS} edit items`,
           }
         }
+        const seenTargets = new Set()
         for (const item of parsedEdits) {
           if (
             !item ||
@@ -632,15 +741,26 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           ) {
             return {
               ok: false,
+              mutated: false,
               reason_code: 'invalid_edit_item',
               error: 'Each item requires non-empty string fields: instance, parameter, proposed_value',
             }
           }
+          const targetKey = `${item.instance.trim()}::${item.kind === 'var' ? 'var' : 'param'}::${item.parameter.trim()}`
+          if (seenTargets.has(targetKey)) {
+            return {
+              ok: false,
+              mutated: false,
+              reason_code: 'duplicate_edit_target',
+              error: `Duplicate edit target in single plan: ${targetKey}`,
+            }
+          }
+          seenTargets.add(targetKey)
         }
 
         const resolved = resolveProviderForSession(key)
         if (!resolved.ok || !resolved.provider) {
-          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+          return { ok: false, mutated: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
 
         const inspected = await resolved.provider.inspectSchematicEditPlan({
@@ -652,24 +772,35 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           signal: exec?.signal,
         })
         if (!inspected.ok) {
-          return inspected
+          return { mutated: false, ...inspected }
         }
 
-        const plan = planStore.mintPlan({
-          sessionKey: key,
-          adsSessionId: inspected.session_id,
-          workspace: inspected.workspace,
-          design: inspected.design,
-          preconditions: inspected.preconditions,
-          operations: inspected.operations,
-          includeSave: Boolean(args.include_save ?? false),
-          summary: args.summary ?? '',
-        })
-        return {
-          ok: true,
-          mutated: false,
-          status: 'awaiting_approval',
-          plan,
+        try {
+          const plan = planStore.mintPlan({
+            sessionKey: key,
+            bindingKey: resolved.bindingKey,
+            adsSessionId: inspected.session_id,
+            sessionIdentity: inspected.session_identity ?? null,
+            workspace: inspected.workspace,
+            design: inspected.design,
+            preconditions: inspected.preconditions,
+            operations: inspected.operations,
+            includeSave: Boolean(args.include_save ?? false),
+            summary: args.summary ?? '',
+          })
+          return {
+            ok: true,
+            mutated: false,
+            status: 'awaiting_approval',
+            plan,
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            mutated: false,
+            reason_code: err?.code ?? 'plan_mint_failed',
+            error: String(err?.message ?? err),
+          }
         }
       },
     })
@@ -677,7 +808,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     const proposeSaveTool = defineReadTool({
       name: 'ads_propose_save_design',
       description:
-        'Read-only M5 preview step for explicitly saving the active schematic to disk: verifies live identity and modified status and mints a single-use save plan_id without saving yet.',
+        'Read-only M5/M7A preview step for explicitly saving the active schematic to disk: verifies live identity, state fingerprint, and modified status and mints a single-use save plan_id without saving yet.',
       parameters: {
         summary: {
           type: 'string',
@@ -688,19 +819,37 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         const key = sessionKeyFromAgent(exec?.agent)
         const state = getOrInitSessionState(key)
         if (!state.enabled) {
-          return { ok: false, reason_code: 'context_capture_disabled' }
+          return { ok: false, mutated: false, reason_code: 'context_capture_disabled' }
+        }
+        if (getEffectiveActionMode(key) !== 'approved-only') {
+          return {
+            ok: false,
+            mutated: false,
+            reason_code: 'action_mode_read_only',
+            detail: state.actionEnforceabilityReason,
+          }
+        }
+        const unresolved = planStore.getUnresolvedOutcome(key)
+        if (unresolved) {
+          return {
+            ok: false,
+            mutated: false,
+            reason_code: 'unresolved_outcome_reconciliation_required',
+            unresolved_outcome: unresolved,
+          }
         }
         const snap = state.turnSnapshot
         if (!snap || snap.status !== 'connected' || !snap.active_design) {
           return {
             ok: false,
+            mutated: false,
             reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
           }
         }
 
         const resolved = resolveProviderForSession(key)
         if (!resolved.ok || !resolved.provider) {
-          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+          return { ok: false, mutated: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
 
         const inspected = await resolved.provider.inspectSchematicEditPlan({
@@ -712,24 +861,35 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           signal: exec?.signal,
         })
         if (!inspected.ok) {
-          return inspected
+          return { mutated: false, ...inspected }
         }
 
-        const plan = planStore.mintPlan({
-          sessionKey: key,
-          adsSessionId: inspected.session_id,
-          workspace: inspected.workspace,
-          design: inspected.design,
-          preconditions: inspected.preconditions,
-          operations: [],
-          includeSave: true,
-          summary: args.summary ?? 'Save active schematic design',
-        })
-        return {
-          ok: true,
-          mutated: false,
-          status: 'awaiting_approval',
-          plan,
+        try {
+          const plan = planStore.mintPlan({
+            sessionKey: key,
+            bindingKey: resolved.bindingKey,
+            adsSessionId: inspected.session_id,
+            sessionIdentity: inspected.session_identity ?? null,
+            workspace: inspected.workspace,
+            design: inspected.design,
+            preconditions: inspected.preconditions,
+            operations: [],
+            includeSave: true,
+            summary: args.summary ?? 'Save active schematic design',
+          })
+          return {
+            ok: true,
+            mutated: false,
+            status: 'awaiting_approval',
+            plan,
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            mutated: false,
+            reason_code: err?.code ?? 'plan_mint_failed',
+            error: String(err?.message ?? err),
+          }
         }
       },
     })
@@ -737,7 +897,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     const applyApprovedTool = defineReadTool({
       name: 'ads_apply_approved_edits',
       description:
-        'Execute a single-use M5 plan_id (from ads_propose_schematic_edits or ads_propose_save_design) AFTER explicit user approval via the DSH pre-execute gate. Revalidates live session, workspace, active schematic window, topology counts, and exact before-values inside an atomic ADS db.Transaction, refreshes GUI annotations, and reads back actual values.',
+        'Execute a single-use M5/M7A plan_id (from ads_propose_schematic_edits or ads_propose_save_design) AFTER explicit user approval via the DSH pre-execute & monotonic guard gate. Revalidates live session/process identity, workspace path digest, active schematic window, canonical state fingerprint, target identity/connectivity, and exact before-values inside an atomic ADS db.Transaction, refreshes GUI annotations, and reads back actual values.',
       parameters: {
         plan_id: {
           type: 'string',
@@ -749,35 +909,60 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         const key = sessionKeyFromAgent(exec?.agent)
         const state = getOrInitSessionState(key)
         if (!state.enabled) {
-          return { ok: false, mutated: false, reason_code: 'context_capture_disabled' }
+          return { ok: false, outcome: 'failed_no_change', mutated: false, saved: false, reason_code: 'context_capture_disabled' }
+        }
+        if (getEffectiveActionMode(key) !== 'approved-only') {
+          return {
+            ok: false,
+            outcome: 'failed_no_change',
+            mutated: false,
+            saved: false,
+            reason_code: 'action_mode_read_only',
+            detail: state.actionEnforceabilityReason,
+          }
         }
 
-        const consumed = planStore.consumeForExecution(args.plan_id, key)
+        const resolved = resolveProviderForSession(key)
+        const currentBindingKey = resolved.ok ? (resolved.bindingKey ?? null) : null
+        const consumed = planStore.consumeForExecution(args.plan_id, key, currentBindingKey)
         if (!consumed.ok) {
-          return { ok: false, mutated: false, reason_code: consumed.code, error: consumed.reason }
+          return { ok: false, outcome: 'invalidated', mutated: false, saved: false, reason_code: consumed.code, error: consumed.reason }
         }
 
         const plan = consumed.plan
-        const resolved = resolveProviderForSession(key)
         if (!resolved.ok || !resolved.provider) {
-          planStore.finalizeExecution(plan.planId, 'failed')
-          return { ok: false, mutated: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+          planStore.finalizeExecution(plan.planId, 'failed_no_change', { reason_code: resolved.reasonCode ?? 'provider_unavailable' })
+          return { ok: false, outcome: 'failed_no_change', mutated: false, saved: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
 
-        const outcome = await resolved.provider.applyApprovedSchematicPlan({
-          expectedSessionId: plan.adsSessionId,
-          expectedWorkspace: plan.workspace,
-          library: plan.design.library,
-          cell: plan.design.cell,
-          view: plan.design.view,
-          preconditions: plan.preconditions,
-          operations: plan.operations,
-          includeSave: plan.includeSave,
-          signal: exec?.signal,
-        })
+        let outcome
+        try {
+          outcome = await resolved.provider.applyApprovedSchematicPlan({
+            expectedSessionId: plan.adsSessionId,
+            expectedSessionIdentity: plan.sessionIdentity,
+            expectedWorkspace: plan.workspace,
+            library: plan.design.library,
+            cell: plan.design.cell,
+            view: plan.design.view,
+            preconditions: plan.privatePreconditions,
+            operations: plan.operations,
+            includeSave: plan.includeSave,
+            signal: exec?.signal,
+          })
+        } catch (err) {
+          outcome = {
+            ok: false,
+            outcome: 'unknown',
+            mutated: null,
+            saved: null,
+            reason_code: 'apply_unexpected_error',
+            error: String(err?.message ?? err),
+          }
+        }
 
+        let finalStatus = 'failed_no_change'
         if (outcome.ok) {
-          planStore.finalizeExecution(plan.planId, 'applied')
+          finalStatus = 'applied'
           if (state.turnSnapshot && state.turnSnapshot.status === 'connected' && typeof outcome.modified === 'boolean') {
             state.turnSnapshot = Object.freeze({
               ...state.turnSnapshot,
@@ -785,14 +970,24 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
             })
             state.contextText = formatSnapshotForContext(state.turnSnapshot)
           }
-        } else if (outcome.reason_code && /changed_since_plan|missing_at_apply/.test(outcome.reason_code)) {
-          planStore.finalizeExecution(plan.planId, 'invalidated')
+        } else if (outcome.outcome === 'partial' || outcome.mutated === true) {
+          finalStatus = 'partial'
+        } else if (outcome.outcome === 'unknown' || outcome.mutated === null) {
+          finalStatus = 'unknown'
+        } else if (
+          outcome.outcome === 'invalidated' ||
+          (outcome.reason_code && /changed_since_plan|missing_at_apply|state_fingerprint_incomplete|library_is_read_only|missing_required_preconditions|not_schematic_view/.test(outcome.reason_code))
+        ) {
+          finalStatus = 'invalidated'
         } else {
-          planStore.finalizeExecution(plan.planId, 'failed')
+          finalStatus = 'failed_no_change'
         }
+
+        planStore.finalizeExecution(plan.planId, finalStatus, outcome)
 
         return {
           plan_id: plan.planId,
+          outcome: outcome.outcome ?? finalStatus,
           ...outcome,
         }
       },
@@ -1028,6 +1223,8 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     decidePendingPlan,
     getSessionState,
     getIndicatorState,
+    getBindingKeyForSession,
+    getEffectiveActionMode,
     setActivePromptSession,
     getCurrentContextText,
     buildTools,
@@ -1090,7 +1287,10 @@ export function apply(ctx, config = {}) {
   }, 'eda-context pre-step capture')
 
   registerEffect(() => {
-    return registerReadOnlyGate(ctx, controller.internalCallIds, controller.planStore)
+    return registerSafetyGate(ctx, controller.internalCallIds, controller.planStore, {
+      getActionMode: () => controller.getEffectiveActionMode(),
+      getBindingKey: (sessionKey) => controller.getBindingKeyForSession(sessionKey),
+    })
   }, 'eda-context dispatch approval and safety gate')
 
   registerEffect(() => {
@@ -1106,14 +1306,17 @@ export function apply(ctx, config = {}) {
   if (typeof ctx?.inject === 'function') {
     ctx.inject(['webServer'], (inner) => {
       if (typeof inner?.effect === 'function') {
-        inner.effect(() => registerWebRoutes(inner, controller), 'eda-context web indicator routes')
+        inner.effect(
+          () => registerWebRoutes(inner, controller, { requireAuth: config.requireWebAuth ?? true }),
+          'eda-context web indicator routes'
+        )
       } else {
-        registerWebRoutes(inner, controller)
+        registerWebRoutes(inner, controller, { requireAuth: config.requireWebAuth ?? true })
       }
     })
   } else {
     registerEffect(() => {
-      return registerWebRoutes(ctx, controller)
+      return registerWebRoutes(ctx, controller, { requireAuth: config.requireWebAuth ?? true })
     }, 'eda-context web indicator routes')
   }
 
