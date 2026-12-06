@@ -13,6 +13,7 @@ Live probing of the remote ADS 2027 GUI revealed that Keysight Data Display (`hp
 - Live verification also caught two non-obvious runtime behaviors:
   1. `python_exec_and_eval` executes `statements` with separate `globals`/`locals` dictionaries, so helper functions called by the entrypoint must be nested inside the entrypoint function.
   2. When a `keysight.ads.dataset` `DataFrame` mixes `float64` sweep columns and `complex128` output columns, `df.iloc[ridx][col]` upcasts real sweep values to `complex128`; indexing column-first (`df[col].iloc[ridx]`) preserves native scalar dtypes.
+  3. `keysight.ads.dds.Text` stores page annotation text on `.string` (not `.text`). Reading `getattr(o, "string", None)` with `max_objects: 60` and `800`-char bounding surfaces instructional notes and plot/listing labels cleanly.
 
 ## 2. What was built
 
@@ -39,7 +40,7 @@ Live probing of the remote ADS 2027 GUI revealed that Keysight Data Display (`hp
 Executed directly through [`src/provider-ads/cli-capture.mjs`](../../src/provider-ads/cli-capture.mjs) and `AdsContextProvider` + `StdioMcpClient` against the user's open remote ADS 2027 GUI session (with `<DDS_A>.dds` focused and `<DDS_B>.dds` saved in the workspace), followed by clean `disconnect_session`:
 - **L0 live capture (`cli-capture.mjs`):** `schema_valid: true`, `estimated_tokens: 163`, `status: "connected"`, `active_dds: { name: "<DDS_A>", file_name: "<DDS_A>.dds", current_page: "<PAGE_1>", default_dataset: "<DDS_A>", page_count: 3, source_design: { library: "<LIB>", cell: "<CELL>", view: "schematic" } }`, `modified: false`, `selection_status: "known"`, `selection: []`.
 - **`listDdsFiles`:** `ok: true`, `counts: { open_dds: 1, workspace_dds: 2, datasets: 2 }`, distinguishing `<DDS_A>` (`is_open: true`) from `<DDS_B>` (`is_open: false`).
-- **`readDdsContents` (open `<DDS_A>`):** `ok: true`, `provenance: "live_dds"`, `active_page: "<PAGE_1>"`, `page_names` (3 pages), `RectPlot` traces (`DC.IC.i`, `line_opt`, `vs(ICmax,VCEvals)`, `line`), markers (`m1`, `m2`), equations, listings, and bounded stats/samples.
+- **`readDdsContents` (open `<DDS_A>`):** `ok: true`, `provenance: "live_dds"`, `active_page: "<PAGE_1>"`, `page_names` (3 pages), `RectPlot` traces (`DC.IC.i`, `line_opt`, `vs(ICmax,VCEvals)`, `line`), markers (`m1`, `m2`), equations, listings, `16` `Text.string` page annotations, and bounded stats/samples.
 - **`readDdsContents` (saved `<DDS_B>.dds`):** `ok: true`, `provenance: "saved_dds"`, read via `dds.open_dds_file(...)` + `dds.close_dds_file(...)` without opening a GUI window.
 - **`readDatasetContents` (`<DDS_A>`, `Sweep1.Sweep2.AC1.AC`):** `ok: true`, `total_rows: 510`, real sweep scalars (`IBB`, `VCE`, `freq`) preserved as plain numbers and `complex128` (`IC.i`) serialized with `{ re, im, mag, phase_deg, db20 }` + magnitude stats.
 
@@ -54,5 +55,5 @@ Executed inside the installed Desktop DSH `0.2.1-rc.5` engine (`ELECTRON_RUN_AS_
   - `GET /eda-context/api/status?sessionId=session-dds-beta` -> `snapshot: null` (zero session crossover).
   - `POST /eda-context/api/toggle` (`session-dds-alpha`, `enabled: false`) -> `snapshot: null, contextText: ""` (immediate stale-context clearing).
 
-### D. Remaining interactive check
-- **Live GUI schematic ↔ DDS interactive switching** (switching windows inside the user's running ADS GUI and re-capturing, plus optional cloud-LLM qualitative explanation in DSH Web) was left user-triggered so the user's open GUI focus and privacy stay untouched.
+### D. User-confirmed interactive DSH Web session
+- Verified interactively by the user in real Desktop DSH Web (`--patch .local/eda-context.overlay.yml`) against the open remote `.dds` display, confirming curve, equation, `Listing`, and `Text.string` annotation visibility. Live GUI schematic ↔ DDS interactive switching remains user-driven on demand.

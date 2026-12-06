@@ -912,7 +912,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         dds_name: {
           type: 'string',
           required: true,
-          description: 'DDS name or filename (e.g. "BJT_IV_Gm_PowerCalcs" or "BJT_IV_Gm_PowerCalcs.dds").',
+          description: 'DDS name or filename (e.g. "PA_SParam_Results" or "PA_SParam_Results.dds").',
         },
         ...ddsReadParams,
       },
@@ -953,7 +953,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         dataset_name: {
           type: 'string',
           required: true,
-          description: 'Dataset name or filename (e.g. "BJT_IV_Gm_PowerCalcs" or "BJT_IV_Gm_PowerCalcs.ds").',
+          description: 'Dataset name or filename (e.g. "PA_Core" or "PA_Core.ds").',
         },
         block_name: {
           type: 'string',
