@@ -31,10 +31,61 @@ export function extractPrefixedJson(stdout) {
 export function buildL0FocusPythonQuery() {
   return `def _edactx_l0_probe():
     import json
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
     from keysight.ads.de import app
 
     def _emit(payload):
-        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":")))
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+    def _cap(text, limit=128):
+        s = str(text)
+        return s if len(s) <= limit else s[: limit - 3] + "..."
+
+    def _has_sibling_dds():
+        if not os.path.exists("/proc"):
+            return True
+        my_ppid = str(os.getppid())
+        try:
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
+                    lp = stat_txt.find("(")
+                    rp = stat_txt.rfind(")")
+                    if lp == -1 or rp == -1:
+                        continue
+                    comm = stat_txt[lp + 1 : rp]
+                    rest = stat_txt[rp + 2 :].split()
+                    ppid = rest[1] if len(rest) > 1 else None
+                    if ppid == my_ppid and "hpeesofdds" in comm:
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    def _get_x11_active_win_id():
+        if not os.environ.get("DISPLAY") or not shutil.which("xprop"):
+            return None
+        try:
+            out = subprocess.check_output(
+                ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+                text=True,
+                timeout=1.5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            idx = out.rfind("0x")
+            if idx != -1:
+                wid = int(out[idx:].split()[0].rstrip(","), 16)
+                return wid if wid > 0 else None
+        except Exception:
+            return None
+        return None
 
     if not bool(de.is_pde_app()):
         _emit({"kind": "unavailable", "reason_code": "not_gui_app_mode"})
@@ -42,6 +93,203 @@ export function buildL0FocusPythonQuery() {
 
     ws_open = bool(de.workspace_is_open())
     ws_name = str(de.active_workspace().path.name) if ws_open else None
+
+    de_qt_active_wid = None
+    de_all_wids = set()
+    try:
+        from PySide6 import QtWidgets
+        qapp = QtWidgets.QApplication.instance()
+        if qapp is not None:
+            aw = qapp.activeWindow()
+            if aw is not None:
+                de_qt_active_wid = int(aw.winId())
+            for w in qapp.topLevelWidgets():
+                if w.isVisible():
+                    de_all_wids.add(int(w.winId()))
+    except Exception:
+        pass
+
+    x_active_wid = _get_x11_active_win_id()
+
+    dds_probe = None
+    dds_bridge = getattr(app, "dds", None)
+    if dds_bridge is not None and hasattr(dds_bridge, "exec_python") and _has_sibling_dds():
+        dds_stmt = """
+def _edactx_dds_l0():
+    import json
+    from keysight.ads import dds
+    try:
+        from keysight.ads.dds import app as dds_app
+    except Exception:
+        dds_app = None
+    qt_active_wid = None
+    try:
+        from PySide6 import QtWidgets
+        qapp = QtWidgets.QApplication.instance()
+        if qapp is not None:
+            aw = qapp.activeWindow()
+            if aw is not None:
+                qt_active_wid = int(aw.winId())
+    except Exception:
+        pass
+
+    def _norm_dds_sel(o):
+        cname = type(o).__name__
+        if any(k in cname for k in ("Plot", "SmithChart", "Listing", "Slider")):
+            stype = "plot" if "Plot" in cname or "SmithChart" in cname else "other"
+        elif "Marker" in cname:
+            stype = "marker"
+        elif "Trace" in cname:
+            stype = "trace"
+        elif "Equation" in cname:
+            stype = "equation"
+        else:
+            stype = "other"
+        label = getattr(o, "title", None) or getattr(o, "expression", None) or getattr(o, "string", None) or getattr(o, "name", None) or cname
+        if label in (None, "", "None", "default"):
+            label = cname
+        return {"type": stype, "name": str(label)[:128]}
+
+    files_out = []
+    for f in dds.get_dds_files():
+        fname = str(getattr(f, "name", "") or "")
+        if not fname:
+            continue
+        def_ds = str(getattr(f, "default_dataset", "") or "")
+        pages = list(getattr(f, "pages", []))
+        is_mod = None
+        try:
+            is_mod = bool(getattr(f, "is_modified", False))
+        except Exception:
+            pass
+        sel_status = "unavailable"
+        sel_items = []
+        sel_trunc = False
+        try:
+            raw_sel = list(getattr(f, "selected_objects", []))
+            if not raw_sel:
+                for p in pages:
+                    ps = list(getattr(p, "selected_objects", []))
+                    if ps:
+                        raw_sel = ps
+                        break
+            sel_items = [_norm_dds_sel(o) for o in raw_sel[:16]]
+            sel_trunc = len(raw_sel) > 16
+            sel_status = "known"
+        except Exception:
+            sel_status = "unavailable"
+
+        wins_out = []
+        for w in getattr(f, "windows", []):
+            pmw = dds_app.get_pyside_main_window(w) if dds_app is not None and hasattr(dds_app, "get_pyside_main_window") else getattr(w, "qwidget", None)
+            wid = None
+            is_act = False
+            if pmw is not None:
+                try:
+                    wid = int(pmw.winId())
+                    is_act = bool(pmw.isActiveWindow())
+                except Exception:
+                    pass
+            cur_page = getattr(getattr(w, "current_page", None), "name", None)
+            wins_out.append({
+                "win_id": wid,
+                "is_active": is_act,
+                "current_page": str(cur_page) if cur_page else None,
+            })
+        files_out.append({
+            "name": fname,
+            "default_dataset": def_ds or None,
+            "page_count": len(pages),
+            "modified": is_mod,
+            "selection_status": sel_status,
+            "selection": sel_items,
+            "selection_truncated": sel_trunc,
+            "windows": wins_out,
+        })
+    return json.dumps({"qt_active_wid": qt_active_wid, "files": files_out}, separators=(",", ":"))
+
+try:
+    _edactx_dds_l0_res = _edactx_dds_l0()
+finally:
+    del _edactx_dds_l0
+"""
+        try:
+            dds_probe = json.loads(dds_bridge.exec_python(dds_stmt, "_edactx_dds_l0_res"))
+        except Exception:
+            dds_probe = None
+
+    dds_files = (dds_probe or {}).get("files", [])
+    dds_qt_active_wid = (dds_probe or {}).get("qt_active_wid")
+    dds_win_entries = []
+    for f_entry in dds_files:
+        for w_entry in f_entry.get("windows", []):
+            dds_win_entries.append((f_entry, w_entry))
+
+    active_dds_match = None
+    if dds_win_entries:
+        if x_active_wid is not None and x_active_wid not in de_all_wids:
+            for f_entry, w_entry in dds_win_entries:
+                if w_entry.get("win_id") == x_active_wid:
+                    active_dds_match = (f_entry, w_entry)
+                    break
+        if active_dds_match is None and dds_qt_active_wid is not None and de_qt_active_wid is None:
+            if x_active_wid is None or x_active_wid not in de_all_wids:
+                for f_entry, w_entry in dds_win_entries:
+                    if w_entry.get("win_id") == dds_qt_active_wid or w_entry.get("is_active"):
+                        active_dds_match = (f_entry, w_entry)
+                        break
+
+    if active_dds_match is not None:
+        if not ws_name:
+            _emit({"kind": "unavailable", "reason_code": "workspace_unavailable"})
+            return
+        f_entry, w_entry = active_dds_match
+        dds_name = f_entry["name"]
+        base_name = Path(dds_name).stem if dds_name.endswith(".dds") else dds_name
+        file_name = dds_name if dds_name.endswith(".dds") else f"{dds_name}.dds"
+        active_dds_obj = {
+            "name": _cap(base_name),
+            "file_name": _cap(file_name),
+            "page_count": int(f_entry.get("page_count", 0)),
+        }
+        if w_entry.get("current_page"):
+            active_dds_obj["current_page"] = _cap(w_entry["current_page"])
+        if f_entry.get("default_dataset"):
+            ds_base = Path(str(f_entry["default_dataset"])).stem
+            if ds_base:
+                active_dds_obj["default_dataset"] = _cap(ds_base)
+
+        # Optionally attach unambiguous source_design if matching open schematic/layout exists
+        target_cell = active_dds_obj.get("default_dataset") or active_dds_obj["name"]
+        matching_designs = []
+        for wt_name in ("SCHEMATIC_WINDOW", "LAYOUT_WINDOW"):
+            wt = getattr(app.WindowType, wt_name, None)
+            if wt is not None:
+                for dw in app.find_windows_by_type(wt):
+                    if bool(dw.is_valid()) and bool(app.is_design_window(dw)):
+                        dd = app.get_design_in_uu_from_window(dw)
+                        if str(dd.cell_name) == target_cell:
+                            matching_designs.append({
+                                "library": _cap(dd.lib_name),
+                                "cell": _cap(dd.cell_name),
+                                "view": _cap(dd.view_name, 64),
+                            })
+        if len(matching_designs) == 1:
+            active_dds_obj["source_design"] = matching_designs[0]
+
+        out = {
+            "kind": "connected_dds",
+            "workspace": ws_name,
+            "active_dds": active_dds_obj,
+            "selection_status": f_entry.get("selection_status", "unavailable"),
+        }
+        if isinstance(f_entry.get("modified"), bool):
+            out["modified"] = f_entry["modified"]
+        if out["selection_status"] == "known":
+            out["selection"] = f_entry.get("selection", [])
+            out["selection_truncated"] = bool(f_entry.get("selection_truncated", False))
+        _emit(out)
+        return
 
     win = app.current_window()
     if win is not None and bool(win.is_valid()) and bool(app.is_design_window(win)):
@@ -115,6 +363,7 @@ export function buildL0FocusPythonQuery() {
         wt = getattr(app.WindowType, wt_name, None)
         if wt is not None:
             open_design_windows += len(app.find_windows_by_type(wt))
+    open_design_windows += len(dds_win_entries)
 
     if open_design_windows == 0:
         _emit({
@@ -959,3 +1208,756 @@ finally:
     del _edactx_m5_apply
 `
 }
+
+const PY_DDS_DATA_HELPERS = `
+    def _has_sibling_dds():
+        if not os.path.exists("/proc"):
+            return True
+        my_ppid = str(os.getppid())
+        try:
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
+                    lp = stat_txt.find("(")
+                    rp = stat_txt.rfind(")")
+                    if lp == -1 or rp == -1:
+                        continue
+                    comm = stat_txt[lp + 1 : rp]
+                    rest = stat_txt[rp + 2 :].split()
+                    ppid = rest[1] if len(rest) > 1 else None
+                    if ppid == my_ppid and "hpeesofdds" in comm:
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+`
+
+/**
+ * Build a deterministic, read-only query listing opened DDS windows and
+ * workspace `.dds` / `.ds` files inside the bound workspace without changing
+ * active focus or launching `hpeesofdds`.
+ */
+export function buildListDdsQuery({
+  expectedWorkspace = null,
+  maxFiles = 50,
+} = {}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: expectedWorkspace,
+    max_files: Math.max(1, Math.min(200, Number(maxFiles) || 50)),
+  })
+
+  return `def _edactx_list_dds():
+    import json
+    import os
+    from pathlib import Path
+    from keysight.ads.de import app
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+${PY_DDS_DATA_HELPERS}
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_path = Path(str(ws.path))
+    ws_name = str(ws_path.name)
+    if cfg["expected_workspace"] and ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+
+    open_map = {}
+    dds_bridge = getattr(app, "dds", None)
+    if dds_bridge is not None and hasattr(dds_bridge, "exec_python") and _has_sibling_dds():
+        stmt = """
+def _edactx_dds_list_open():
+    import json
+    from pathlib import Path
+    from keysight.ads import dds
+    out = []
+    for f in dds.get_dds_files():
+        fname = str(getattr(f, "name", "") or "")
+        if not fname:
+            continue
+        stem = Path(fname).stem if fname.endswith(".dds") else fname
+        wins = list(getattr(f, "windows", []))
+        cur_page = None
+        if wins:
+            cp = getattr(wins[0], "current_page", None)
+            cur_page = str(cp.name) if cp is not None else None
+        def_ds = str(getattr(f, "default_dataset", "") or "")
+        out.append({
+            "name": stem,
+            "file_name": fname if fname.endswith(".dds") else f"{stem}.dds",
+            "is_open": True,
+            "is_modified": bool(getattr(f, "is_modified", False)),
+            "default_dataset": Path(def_ds).stem if def_ds else None,
+            "current_page": cur_page,
+            "pages": [str(p.name) for p in getattr(f, "pages", [])],
+        })
+    return json.dumps(out, separators=(",", ":"))
+
+try:
+    _edactx_dds_list_res = _edactx_dds_list_open()
+finally:
+    del _edactx_dds_list_open
+"""
+        try:
+            for item in json.loads(dds_bridge.exec_python(stmt, "_edactx_dds_list_res")):
+                open_map[item["name"]] = item
+        except Exception:
+            pass
+
+    max_files = cfg["max_files"]
+    disk_dds = sorted(ws_path.glob("*.dds"))
+    entries = []
+    seen = set()
+    for name, info in open_map.items():
+        if len(entries) >= max_files:
+            break
+        seen.add(name)
+        entries.append(info)
+
+    for p in disk_dds:
+        if len(entries) >= max_files:
+            break
+        if p.stem in seen:
+            continue
+        seen.add(p.stem)
+        entries.append({
+            "name": p.stem,
+            "file_name": p.name,
+            "is_open": False,
+            "is_modified": False,
+        })
+
+    data_dir = ws_path / "data"
+    disk_ds = sorted(data_dir.glob("*.ds")) if data_dir.exists() else []
+    datasets = [{"name": p.stem, "file_name": p.name} for p in disk_ds[:max_files]]
+
+    _emit({
+        "ok": True,
+        "workspace": ws_name,
+        "counts": {
+            "open_dds": len(open_map),
+            "workspace_dds": len(disk_dds),
+            "datasets": len(disk_ds),
+        },
+        "truncated": {
+            "dds": (len(open_map) + len(disk_dds)) > max_files and len(entries) >= max_files,
+            "datasets": len(disk_ds) > max_files,
+        },
+        "dds_files": entries,
+        "datasets": datasets,
+    })
+
+try:
+    _edactx_list_dds()
+finally:
+    del _edactx_list_dds
+`
+}
+
+/**
+ * Build a deterministic, read-only L1 DDS inspection query returning pages,
+ * plots, traces, markers, equations, listings, and bounded evaluated numerical
+ * summaries/samples from either the live `hpeesofdds` process (`live_dds`)
+ * or a saved `.dds` file inside the bound workspace (`saved_dds`).
+ */
+export function buildBoundedDdsReadQuery({
+  expectedWorkspace = null,
+  ddsName,
+  pageName = null,
+  traceFilter = null,
+  includeData = true,
+  maxPages = 3,
+  maxObjects = 60,
+  maxPoints = 20,
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: expectedWorkspace,
+    dds_name: String(ddsName),
+    page_name: pageName !== null && pageName !== undefined && String(pageName).trim() !== ''
+      ? String(pageName).trim()
+      : null,
+    trace_filter: traceFilter !== null && traceFilter !== undefined && String(traceFilter).trim() !== ''
+      ? String(traceFilter).trim()
+      : null,
+    include_data: Boolean(includeData),
+    max_pages: Math.max(1, Math.min(20, Number(maxPages) || 3)),
+    max_objects: Math.max(1, Math.min(150, Number(maxObjects) || 60)),
+    max_points: Math.max(2, Math.min(100, Number(maxPoints) || 20)),
+  })
+
+  return `def _edactx_l1_dds():
+    import json
+    import math
+    import os
+    from pathlib import Path
+    from keysight.ads.de import app
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+${PY_DDS_DATA_HELPERS}
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_path = Path(str(ws.path))
+    ws_name = str(ws_path.name)
+    if cfg["expected_workspace"] and ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+
+    raw_name = cfg["dds_name"].strip()
+    if not raw_name or "/" in raw_name or "\\\\" in raw_name or ".." in raw_name:
+        _emit({"ok": False, "reason_code": "invalid_dds_name"})
+        return
+    target_stem = Path(raw_name).stem if raw_name.endswith(".dds") else raw_name
+    target_file = f"{target_stem}.dds"
+
+    # Shared Python extraction logic (identical for live hpeesofdds and saved dds.open_dds_file)
+    extract_src = """
+def _edactx_extract_dds_file(f, cfg_dict):
+    import math
+    from pathlib import Path
+
+    def _safe_float(x):
+        try:
+            fx = float(x)
+            return None if (math.isnan(fx) or math.isinf(fx)) else fx
+        except Exception:
+            return None
+
+    def _serialize_val(v):
+        if v is None or isinstance(v, (bool, str)):
+            return v
+        try:
+            if hasattr(v, "item") and not isinstance(v, (int, float, complex)):
+                return _serialize_val(v.item())
+        except Exception:
+            pass
+        if isinstance(v, int):
+            return int(v)
+        if isinstance(v, float):
+            return _safe_float(v)
+        if isinstance(v, complex) or (hasattr(v, "real") and hasattr(v, "imag") and not isinstance(v, (int, float, bool))):
+            re = _safe_float(v.real)
+            im = _safe_float(v.imag)
+            mag = _safe_float(abs(v)) if (re is not None and im is not None) else None
+            ang = _safe_float(math.degrees(math.atan2(im, re))) if (re is not None and im is not None) else None
+            entry = {"re": re, "im": im, "mag": mag, "phase_deg": ang}
+            if mag is not None and mag > 0:
+                entry["db20"] = _safe_float(20.0 * math.log10(mag))
+            return entry
+        return str(v)
+
+    def _summarize_var(var_obj, include_data, max_pts):
+        if var_obj is None:
+            return None
+        if not hasattr(var_obj, "to_dataframe"):
+            return {"kind": "scalar", "value": _serialize_val(var_obj)}
+        if not include_data:
+            return {"kind": "block", "block_name": str(getattr(var_obj, "name", ""))}
+        try:
+            df = var_obj.to_dataframe().reset_index()
+        except Exception as exc:
+            return {"kind": "block_error", "error": str(exc)}
+        total_rows = int(len(df))
+        cols = [str(c) for c in df.columns]
+        stats = {}
+        for col in df.columns:
+            cname = str(col)
+            series = df[col]
+            is_cpx = False
+            try:
+                dtype_str = str(series.dtype)
+                is_cpx = "complex" in dtype_str.lower()
+            except Exception:
+                pass
+            vals = list(series)
+            if total_rows == 0:
+                stats[cname] = {"count": 0}
+                continue
+            if is_cpx:
+                mags = [_safe_float(abs(x)) for x in vals]
+                mags_clean = [m for m in mags if m is not None]
+                stats[cname] = {
+                    "is_complex": True,
+                    "count": total_rows,
+                    "mag_min": min(mags_clean) if mags_clean else None,
+                    "mag_max": max(mags_clean) if mags_clean else None,
+                    "mag_mean": _safe_float(sum(mags_clean) / len(mags_clean)) if mags_clean else None,
+                    "first": _serialize_val(vals[0]),
+                    "last": _serialize_val(vals[-1]),
+                }
+            else:
+                nums = [_safe_float(x) for x in vals]
+                nums_clean = [n for n in nums if n is not None]
+                if nums_clean:
+                    stats[cname] = {
+                        "count": total_rows,
+                        "min": min(nums_clean),
+                        "max": max(nums_clean),
+                        "mean": _safe_float(sum(nums_clean) / len(nums_clean)),
+                        "first": nums_clean[0],
+                        "last": nums_clean[-1],
+                    }
+                else:
+                    stats[cname] = {"count": total_rows, "first": _serialize_val(vals[0]), "last": _serialize_val(vals[-1])}
+        if total_rows <= max_pts:
+            indices = list(range(total_rows))
+        else:
+            indices = sorted(set(
+                [int(round(i * (total_rows - 1) / (max_pts - 1))) for i in range(max_pts)]
+            ))
+        samples = []
+        for ridx in indices:
+            row_dict = {}
+            for col in df.columns:
+                row_dict[str(col)] = _serialize_val(df[col].iloc[ridx])
+            samples.append(row_dict)
+        return {
+            "kind": "dataframe",
+            "total_rows": total_rows,
+            "columns": cols,
+            "sampled_rows_count": len(samples),
+            "truncated": total_rows > len(samples),
+            "stats": stats,
+            "samples": samples,
+        }
+
+    flt = cfg_dict.get("trace_filter")
+    flt_lower = flt.lower() if flt else None
+    include_data = bool(cfg_dict.get("include_data", True))
+    max_pts = int(cfg_dict.get("max_points", 20))
+    max_objs = int(cfg_dict.get("max_objects", 40))
+
+    wins = list(getattr(f, "windows", []))
+    active_page_name = None
+    if wins:
+        cp = getattr(wins[0], "current_page", None)
+        active_page_name = str(cp.name) if cp is not None else None
+
+    all_pages = list(getattr(f, "pages", []))
+    all_page_names = [str(p.name) for p in all_pages]
+
+    req_page = cfg_dict.get("page_name")
+    if req_page:
+        selected_pages = [p for p in all_pages if str(p.name) == req_page]
+        if not selected_pages:
+            return {"ok": False, "reason_code": "dds_page_not_found", "page_names": all_page_names}
+    else:
+        ordered = []
+        if active_page_name:
+            for p in all_pages:
+                if str(p.name) == active_page_name:
+                    ordered.append(p)
+        for p in all_pages:
+            if p not in ordered:
+                ordered.append(p)
+        selected_pages = ordered[: int(cfg_dict.get("max_pages", 3))]
+
+    pages_out = []
+    for p in selected_pages:
+        type_counts = {}
+        items_out = []
+        all_objs = list(getattr(p, "objects", []))
+        for o in all_objs:
+            cname = type(o).__name__
+            type_counts[cname] = type_counts.get(cname, 0) + 1
+            if len(items_out) >= max_objs:
+                continue
+
+            if hasattr(o, "traces"):
+                raw_title = getattr(o, "title", None)
+                title_str = str(raw_title) if raw_title is not None else None
+                traces_out = []
+                for t in list(getattr(o, "traces", [])):
+                    expr = str(getattr(t, "expression", "") or "")
+                    if flt_lower and flt_lower not in expr.lower() and (not title_str or flt_lower not in title_str.lower()):
+                        continue
+                    t_entry = {
+                        "expression": expr,
+                        "uses_python": bool(getattr(t, "uses_python", False)) if hasattr(t, "uses_python") else None,
+                    }
+                    if hasattr(t, "trace_type"):
+                        tt = getattr(t, "trace_type", None)
+                        if tt is not None:
+                            t_entry["trace_type"] = str(tt)
+                    if hasattr(t, "markers"):
+                        t_entry["markers"] = [
+                            {
+                                "name": str(getattr(m, "name", "")),
+                                "indep_value": str(getattr(m, "indep_value", "")).strip(),
+                                "dep_value": str(getattr(m, "dep_value", "")).strip(),
+                                "marker_type": str(getattr(m, "marker_type", "")),
+                            }
+                            for m in list(getattr(t, "markers", []))[:16]
+                        ]
+                    t_entry["data"] = _summarize_var(getattr(t, "variable", None), include_data, max_pts)
+                    traces_out.append(t_entry)
+
+                if flt_lower and not traces_out:
+                    continue
+
+                axes_out = []
+                if hasattr(o, "axes"):
+                    for a in list(getattr(o, "axes", []))[:8]:
+                        lbl = getattr(a, "label", None)
+                        ori = getattr(a, "orientation", None)
+                        axes_out.append({
+                            "name": str(getattr(a, "name", "")),
+                            "label": str(lbl) if lbl is not None else None,
+                            "orientation": str(ori) if ori is not None else None,
+                        })
+
+                obj_entry = {
+                    "kind": cname,
+                    "title": title_str,
+                    "traces": traces_out,
+                }
+                if axes_out:
+                    obj_entry["axes"] = axes_out
+                if hasattr(o, "limit_lines"):
+                    ll = list(getattr(o, "limit_lines", []))
+                    if ll:
+                        obj_entry["limit_lines"] = [str(getattr(x, "name", type(x).__name__)) for x in ll[:10]]
+                items_out.append(obj_entry)
+
+            elif "Equation" in cname:
+                expr = str(getattr(o, "expression", "") or "")
+                if flt_lower and flt_lower not in expr.lower():
+                    continue
+                items_out.append({
+                    "kind": cname,
+                    "expression": expr,
+                    "is_visible": bool(getattr(o, "is_visible", True)) if hasattr(o, "is_visible") else None,
+                    "data": _summarize_var(getattr(o, "variable", None), include_data, max_pts),
+                })
+
+            elif cname == "Text":
+                txt = getattr(o, "string", None)
+                if txt is None:
+                    txt = getattr(o, "text", None)
+                txt_str = str(txt).strip() if txt is not None else ""
+                if not txt_str:
+                    continue
+                if flt_lower and flt_lower not in txt_str.lower():
+                    continue
+                items_out.append({
+                    "kind": "Text",
+                    "text": txt_str[:800],
+                })
+
+        pages_out.append({
+            "name": str(p.name),
+            "is_active_page": (str(p.name) == active_page_name),
+            "total_objects": len(all_objs),
+            "object_type_counts": type_counts,
+            "returned_items": len(items_out),
+            "truncated": len(all_objs) > max_objs and len(items_out) >= max_objs,
+            "items": items_out,
+        })
+
+    def_ds = str(getattr(f, "default_dataset", "") or "")
+    aliases_raw = getattr(f, "dataset_aliases", {}) or {}
+    aliases = {str(k): Path(str(v)).stem for k, v in dict(aliases_raw).items()}
+    return {
+        "ok": True,
+        "name": Path(str(getattr(f, "name", ""))).stem or str(getattr(f, "name", "")),
+        "default_dataset": Path(def_ds).stem if def_ds else None,
+        "dataset_aliases": aliases,
+        "modified": bool(getattr(f, "is_modified", False)),
+        "active_page": active_page_name,
+        "page_names": all_page_names,
+        "pages_truncated": (req_page is None and len(all_pages) > len(pages_out)),
+        "pages": pages_out,
+    }
+"""
+
+    result = None
+    provenance = "saved_dds"
+    dds_bridge = getattr(app, "dds", None)
+    if dds_bridge is not None and hasattr(dds_bridge, "exec_python") and _has_sibling_dds():
+        import textwrap
+        indented_extract = textwrap.indent(extract_src, "    ")
+        live_stmt = f"""
+def _edactx_dds_read_live():
+    import json
+    from pathlib import Path
+    from keysight.ads import dds
+{indented_extract}
+    _cfg = json.loads({json.dumps(json.dumps(cfg))})
+    _tstem = {json.dumps(target_stem)}
+    for f in dds.get_dds_files():
+        fname = str(getattr(f, "name", "") or "")
+        fstem = Path(fname).stem if fname.endswith(".dds") else fname
+        if fstem == _tstem or fname == _cfg["dds_name"]:
+            return json.dumps(_edactx_extract_dds_file(f, _cfg), separators=(",", ":"), allow_nan=False)
+    return json.dumps(None)
+
+try:
+    _edactx_dds_read_res = _edactx_dds_read_live()
+finally:
+    del _edactx_dds_read_live
+"""
+        try:
+            live_parsed = json.loads(dds_bridge.exec_python(live_stmt, "_edactx_dds_read_res"))
+            if live_parsed is not None:
+                result = live_parsed
+                provenance = "live_dds"
+        except Exception:
+            result = None
+
+    if result is None:
+        from keysight.ads import dds
+        candidate = (ws_path / target_file).resolve()
+        try:
+            candidate.relative_to(ws_path.resolve())
+        except Exception:
+            _emit({"ok": False, "reason_code": "dds_outside_bound_workspace"})
+            return
+        if not candidate.exists():
+            _emit({"ok": False, "reason_code": "dds_file_not_found", "file_name": target_file})
+            return
+
+        ns = {}
+        exec(extract_src, ns)
+        opened = dds.open_dds_file(str(candidate))
+        try:
+            result = ns["_edactx_extract_dds_file"](opened, cfg)
+        finally:
+            try:
+                dds.close_dds_file(opened)
+            except Exception:
+                pass
+
+    if not result.get("ok"):
+        _emit({**result, "workspace": ws_name})
+        return
+
+    result["workspace"] = ws_name
+    result["file_name"] = target_file
+    result["provenance"] = provenance
+    _emit(result)
+
+try:
+    _edactx_l1_dds()
+finally:
+    del _edactx_l1_dds
+`
+}
+
+/**
+ * Build a deterministic, read-only L1 `.ds` dataset inspection query inside
+ * the bound workspace (`data/<name>.ds`), returning varblock names, sweep/column
+ * summary statistics, and uniformly downsampled rows.
+ */
+export function buildBoundedDatasetReadQuery({
+  expectedWorkspace = null,
+  datasetName,
+  blockName = null,
+  variables = null,
+  maxPoints = 25,
+  maxBlocks = 4,
+}) {
+  const varsList = Array.isArray(variables)
+    ? variables.map((v) => String(v).trim()).filter(Boolean)
+    : typeof variables === 'string' && variables.trim()
+      ? variables.split(',').map((v) => v.trim()).filter(Boolean)
+      : []
+
+  const argsJson = JSON.stringify({
+    expected_workspace: expectedWorkspace,
+    dataset_name: String(datasetName),
+    block_name: blockName !== null && blockName !== undefined && String(blockName).trim() !== ''
+      ? String(blockName).trim()
+      : null,
+    variables: varsList,
+    max_points: Math.max(2, Math.min(200, Number(maxPoints) || 25)),
+    max_blocks: Math.max(1, Math.min(16, Number(maxBlocks) || 4)),
+  })
+
+  return `def _edactx_l1_dataset():
+    import json
+    import math
+    from pathlib import Path
+    from keysight.ads import dataset
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+    def _safe_float(x):
+        try:
+            fx = float(x)
+            return None if (math.isnan(fx) or math.isinf(fx)) else fx
+        except Exception:
+            return None
+
+    def _serialize_val(v):
+        if v is None or isinstance(v, (bool, str)):
+            return v
+        try:
+            if hasattr(v, "item") and not isinstance(v, (int, float, complex)):
+                return _serialize_val(v.item())
+        except Exception:
+            pass
+        if isinstance(v, int):
+            return int(v)
+        if isinstance(v, float):
+            return _safe_float(v)
+        if isinstance(v, complex) or (hasattr(v, "real") and hasattr(v, "imag") and not isinstance(v, (int, float, bool))):
+            re = _safe_float(v.real)
+            im = _safe_float(v.imag)
+            mag = _safe_float(abs(v)) if (re is not None and im is not None) else None
+            ang = _safe_float(math.degrees(math.atan2(im, re))) if (re is not None and im is not None) else None
+            entry = {"re": re, "im": im, "mag": mag, "phase_deg": ang}
+            if mag is not None and mag > 0:
+                entry["db20"] = _safe_float(20.0 * math.log10(mag))
+            return entry
+        return str(v)
+
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_path = Path(str(ws.path))
+    ws_name = str(ws_path.name)
+    if cfg["expected_workspace"] and ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+
+    raw_name = cfg["dataset_name"].strip()
+    if not raw_name or "/" in raw_name or "\\\\" in raw_name or ".." in raw_name:
+        _emit({"ok": False, "reason_code": "invalid_dataset_name"})
+        return
+    ds_stem = Path(raw_name).stem if raw_name.endswith(".ds") else raw_name
+    ds_file = f"{ds_stem}.ds"
+
+    cand_data = (ws_path / "data" / ds_file).resolve()
+    cand_root = (ws_path / ds_file).resolve()
+    target_path = cand_data if cand_data.exists() else cand_root
+    try:
+        target_path.relative_to(ws_path.resolve())
+    except Exception:
+        _emit({"ok": False, "reason_code": "dataset_outside_bound_workspace"})
+        return
+    if not target_path.exists():
+        _emit({"ok": False, "reason_code": "dataset_not_found", "file_name": ds_file})
+        return
+
+    ds = dataset.open(target_path)
+    all_blocks = [str(b) for b in getattr(ds, "varblock_names", [])]
+    req_block = cfg["block_name"]
+    if req_block:
+        if req_block not in all_blocks:
+            _emit({"ok": False, "reason_code": "dataset_block_not_found", "varblock_names": all_blocks})
+            return
+        selected_blocks = [req_block]
+    else:
+        selected_blocks = all_blocks[: cfg["max_blocks"]]
+
+    var_filter = set(cfg["variables"])
+    max_pts = cfg["max_points"]
+    blocks_out = []
+    for bname in selected_blocks:
+        vb = ds[bname]
+        df_raw = vb.to_dataframe()
+        index_names = [str(n) for n in df_raw.index.names if n is not None]
+        df = df_raw.reset_index()
+        all_cols = [str(c) for c in df.columns]
+        if var_filter:
+            keep_cols = [c for c in all_cols if c in index_names or c in var_filter]
+            if not keep_cols:
+                keep_cols = all_cols
+        else:
+            keep_cols = all_cols[:24]
+
+        total_rows = int(len(df))
+        stats = {}
+        for cname in keep_cols:
+            series = df[cname]
+            is_cpx = "complex" in str(getattr(series, "dtype", "")).lower()
+            vals = list(series)
+            if total_rows == 0:
+                stats[cname] = {"count": 0}
+                continue
+            if is_cpx:
+                mags = [_safe_float(abs(x)) for x in vals]
+                mags_clean = [m for m in mags if m is not None]
+                stats[cname] = {
+                    "is_complex": True,
+                    "count": total_rows,
+                    "mag_min": min(mags_clean) if mags_clean else None,
+                    "mag_max": max(mags_clean) if mags_clean else None,
+                    "mag_mean": _safe_float(sum(mags_clean) / len(mags_clean)) if mags_clean else None,
+                    "first": _serialize_val(vals[0]),
+                    "last": _serialize_val(vals[-1]),
+                }
+            else:
+                nums = [_safe_float(x) for x in vals]
+                nums_clean = [n for n in nums if n is not None]
+                if nums_clean:
+                    stats[cname] = {
+                        "count": total_rows,
+                        "min": min(nums_clean),
+                        "max": max(nums_clean),
+                        "mean": _safe_float(sum(nums_clean) / len(nums_clean)),
+                        "first": nums_clean[0],
+                        "last": nums_clean[-1],
+                    }
+                else:
+                    stats[cname] = {"count": total_rows, "first": _serialize_val(vals[0]), "last": _serialize_val(vals[-1])}
+
+        if total_rows <= max_pts:
+            indices = list(range(total_rows))
+        else:
+            indices = sorted(set(
+                [int(round(i * (total_rows - 1) / (max_pts - 1))) for i in range(max_pts)]
+            ))
+        samples = []
+        for ridx in indices:
+            row_dict = {}
+            for cname in keep_cols:
+                row_dict[cname] = _serialize_val(df[cname].iloc[ridx])
+            samples.append(row_dict)
+
+        blocks_out.append({
+            "name": bname,
+            "index_columns": index_names,
+            "columns": keep_cols,
+            "columns_truncated": len(all_cols) > len(keep_cols),
+            "total_rows": total_rows,
+            "sampled_rows_count": len(samples),
+            "truncated": total_rows > len(samples),
+            "stats": stats,
+            "samples": samples,
+        })
+
+    _emit({
+        "ok": True,
+        "workspace": ws_name,
+        "dataset": ds_stem,
+        "file_name": ds_file,
+        "varblock_names": all_blocks,
+        "blocks_truncated": req_block is None and len(all_blocks) > len(blocks_out),
+        "blocks": blocks_out,
+    })
+
+try:
+    _edactx_l1_dataset()
+finally:
+    del _edactx_l1_dataset
+`
+}
+

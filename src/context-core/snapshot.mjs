@@ -103,6 +103,71 @@ export function createConnectedSnapshot({
   return finalizeSnapshot(snap)
 }
 
+export function createConnectedDdsSnapshot({
+  sessionId,
+  workspace,
+  activeDds,
+  modified,
+  selectionStatus,
+  selection,
+  selectionTruncated,
+  capturedAt = nowUtcIso(),
+}) {
+  const ddsObj = {
+    name: capIdentifier(activeDds?.name, MAX_ID_LENGTH),
+  }
+  if (activeDds?.file_name) {
+    ddsObj.file_name = sanitizeWorkspaceName(activeDds.file_name)
+  }
+  if (activeDds?.current_page) {
+    ddsObj.current_page = capIdentifier(activeDds.current_page, MAX_ID_LENGTH)
+  }
+  if (activeDds?.default_dataset) {
+    ddsObj.default_dataset = sanitizeWorkspaceName(activeDds.default_dataset)
+  }
+  if (typeof activeDds?.page_count === 'number' && Number.isInteger(activeDds.page_count) && activeDds.page_count >= 0) {
+    ddsObj.page_count = activeDds.page_count
+  }
+  if (activeDds?.source_design && typeof activeDds.source_design === 'object') {
+    ddsObj.source_design = Object.freeze({
+      library: capIdentifier(activeDds.source_design.library, MAX_ID_LENGTH),
+      cell: capIdentifier(activeDds.source_design.cell, MAX_ID_LENGTH),
+      view: capIdentifier(activeDds.source_design.view, MAX_VIEW_LENGTH),
+    })
+  }
+
+  const snap = {
+    schema_version: 1,
+    eda: 'ads',
+    captured_at: capturedAt,
+    status: 'connected',
+    session_id: capIdentifier(sessionId, MAX_ID_LENGTH),
+    workspace: sanitizeWorkspaceName(workspace),
+    active_dds: Object.freeze(ddsObj),
+  }
+
+  if (typeof modified === 'boolean') {
+    snap.modified = modified
+  }
+
+  if (selectionStatus === 'known') {
+    const rawList = Array.isArray(selection) ? selection : []
+    const capped = rawList.slice(0, MAX_SELECTION_ITEMS).map((item) =>
+      Object.freeze({
+        type: item.type,
+        name: capIdentifier(item.name, MAX_ID_LENGTH),
+      })
+    )
+    snap.selection_status = 'known'
+    snap.selection = Object.freeze(capped)
+    snap.selection_truncated = Boolean(selectionTruncated) || rawList.length > MAX_SELECTION_ITEMS
+  } else if (selectionStatus === 'unavailable') {
+    snap.selection_status = 'unavailable'
+  }
+
+  return finalizeSnapshot(snap)
+}
+
 export function createNoDesignSnapshot({
   sessionId,
   workspace,

@@ -38,6 +38,12 @@ window.__ModuleLoader__.load({
         const star = snap.modified ? ' *' : ''
         return { badge: `ADS: ${d.cell}:${d.view}${star}`, tone: 'ok' }
       }
+      if (snap.status === 'connected' && snap.active_dds) {
+        const dds = snap.active_dds
+        const star = snap.modified ? ' *' : ''
+        const label = dds.file_name || `${dds.name}.dds`
+        return { badge: `ADS: ${label}${star}`, tone: 'ok' }
+      }
       if (snap.status === 'no_design') {
         return { badge: 'ADS: no design', tone: 'warn' }
       }
@@ -232,6 +238,8 @@ window.__ModuleLoader__.load({
       const enabled = state ? Boolean(state.enabled) : true
       const snap = enabled ? state?.snapshot : null
       const ad = snap?.active_design
+      const dds = snap?.active_dds
+      const hasDoc = Boolean(ad || dds)
 
       let selectionSummary = '—'
       if (snap?.selection_status === 'known') {
@@ -288,10 +296,16 @@ window.__ModuleLoader__.load({
           snap?.reason_code ? row('Reason', snap.reason_code) : null,
           snap?.workspace ? row('Workspace', snap.workspace) : null,
           ad ? row('Active Design', `${ad.library}:${ad.cell}:${ad.view}`) : null,
+          dds ? row('Active DDS', dds.file_name || `${dds.name}.dds`) : null,
+          dds?.current_page ? row('DDS Page', dds.current_page) : null,
+          dds?.default_dataset ? row('Default Dataset', dds.default_dataset) : null,
+          dds?.source_design
+            ? row('Source Design', `${dds.source_design.library}:${dds.source_design.cell}:${dds.source_design.view}`)
+            : null,
           typeof snap?.modified === 'boolean'
             ? row('Editor State', snap.modified ? 'Modified (unsaved *)' : 'Clean (saved)')
             : null,
-          ad ? row('Selection (optional)', selectionSummary) : null,
+          hasDoc ? row('Selection (optional)', selectionSummary) : null,
           snap?.captured_at ? row('Captured At', snap.captured_at) : null
         ),
         state?.pendingPlan &&

@@ -5,6 +5,9 @@ export {
   buildL0FocusPythonQuery,
   buildBoundedSchematicReadQuery,
   buildBoundedLayoutReadQuery,
+  buildListDdsQuery,
+  buildBoundedDdsReadQuery,
+  buildBoundedDatasetReadQuery,
   buildInspectSchematicEditPlanQuery,
   buildApplyApprovedSchematicPlanQuery,
 } from './queries.mjs'

@@ -9,6 +9,7 @@ export {
   normalizeReasonCode,
   nowUtcIso,
   createConnectedSnapshot,
+  createConnectedDdsSnapshot,
   createNoDesignSnapshot,
   createErrorSnapshot,
   snapshotEquivalenceKey,

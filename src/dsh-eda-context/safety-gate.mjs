@@ -23,7 +23,7 @@ const SHELL_BYPASS_RE = /(^|[^A-Za-z0-9_.-])(ssh|ads-mcp|hpeesofsim)(\.exe)?(\s|
 const DEFAULT_SESSION_KEY = '__default__'
 
 export const RAW_ADS_PYTHON_DENY_REASON =
-  'EDA Context Bridge gate: direct calls to execute_python / start_local_session are denied to prevent unapproved ADS mutations or headless session drift. Use ads_read_active_schematic / ads_read_active_layout for reads, or ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits.'
+  'EDA Context Bridge gate: direct calls to execute_python / start_local_session are denied to prevent unapproved ADS mutations or headless session drift. Use ads_read_active_schematic / ads_read_active_layout / ads_read_active_dds / ads_read_dds / ads_read_dataset for reads, or ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits.'
 
 export const SHELL_ADS_BYPASS_DENY_REASON =
   'EDA Context Bridge gate: invoking ssh, ads-mcp, or ADS batch binaries through a shell tool is denied so all ADS access stays within the session-bound, approval-enforced MCP channel.'
