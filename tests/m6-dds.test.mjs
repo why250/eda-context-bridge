@@ -100,7 +100,7 @@ class Equation:
 
 class Text:
     def __init__(self, text):
-        self.text = text
+        self.string = text
 
 class Trace:
     def __init__(self, expression, variable, markers=None):
@@ -335,6 +335,8 @@ test('M6 Python queries: L0 switches cleanly between DDS, schematic, and main wi
   assert.equal(plot0.traces[0].data.total_rows, 40)
   assert.equal(plot0.traces[0].data.sampled_rows_count, 8)
   assert.equal(plot0.traces[0].data.stats['S(2,1)'].is_complex, true)
+  const textItem = readLive.pages[0].items.find((it) => it.kind === 'Text')
+  assert.equal(textItem?.text, 'PA Small-Signal Gain')
 
   // 6. ads_read_dds falls back to saved_dds for unopened workspace file & blocks traversal
   const readSaved = runGeneratedDdsPython(

@@ -817,7 +817,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
       max_objects: {
         type: 'integer',
-        description: 'Maximum plots/equations/listings per page (1..100, default 40).',
+        description: 'Maximum plots/equations/listings/texts per page (1..150, default 60).',
       },
       max_points: {
         type: 'integer',
@@ -892,7 +892,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           traceFilter: args.trace_filter ?? null,
           includeData: args.include_data ?? true,
           maxPages: args.max_pages ?? 3,
-          maxObjects: args.max_objects ?? 40,
+          maxObjects: args.max_objects ?? 60,
           maxPoints: args.max_points ?? 20,
           expectedWorkspace: snap.workspace,
           signal: exec?.signal,
@@ -933,7 +933,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           traceFilter: args.trace_filter ?? null,
           includeData: args.include_data ?? true,
           maxPages: args.max_pages ?? 3,
-          maxObjects: args.max_objects ?? 40,
+          maxObjects: args.max_objects ?? 60,
           maxPoints: args.max_points ?? 20,
           expectedWorkspace: expectedWs,
           signal: exec?.signal,

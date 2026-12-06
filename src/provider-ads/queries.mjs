@@ -145,7 +145,7 @@ def _edactx_dds_l0():
             stype = "equation"
         else:
             stype = "other"
-        label = getattr(o, "title", None) or getattr(o, "expression", None) or getattr(o, "name", None) or cname
+        label = getattr(o, "title", None) or getattr(o, "expression", None) or getattr(o, "string", None) or getattr(o, "name", None) or cname
         if label in (None, "", "None", "default"):
             label = cname
         return {"type": stype, "name": str(label)[:128]}
@@ -1376,7 +1376,7 @@ export function buildBoundedDdsReadQuery({
   traceFilter = null,
   includeData = true,
   maxPages = 3,
-  maxObjects = 40,
+  maxObjects = 60,
   maxPoints = 20,
 }) {
   const argsJson = JSON.stringify({
@@ -1390,7 +1390,7 @@ export function buildBoundedDdsReadQuery({
       : null,
     include_data: Boolean(includeData),
     max_pages: Math.max(1, Math.min(20, Number(maxPages) || 3)),
-    max_objects: Math.max(1, Math.min(100, Number(maxObjects) || 40)),
+    max_objects: Math.max(1, Math.min(150, Number(maxObjects) || 60)),
     max_points: Math.max(2, Math.min(100, Number(maxPoints) || 20)),
   })
 
@@ -1644,7 +1644,9 @@ def _edactx_extract_dds_file(f, cfg_dict):
                 })
 
             elif cname == "Text":
-                txt = getattr(o, "text", None)
+                txt = getattr(o, "string", None)
+                if txt is None:
+                    txt = getattr(o, "text", None)
                 txt_str = str(txt).strip() if txt is not None else ""
                 if not txt_str:
                     continue
@@ -1652,7 +1654,7 @@ def _edactx_extract_dds_file(f, cfg_dict):
                     continue
                 items_out.append({
                     "kind": "Text",
-                    "text": txt_str[:240],
+                    "text": txt_str[:800],
                 })
 
         pages_out.append({
