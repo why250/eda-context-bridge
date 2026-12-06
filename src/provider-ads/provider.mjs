@@ -495,6 +495,7 @@ export class AdsContextProvider {
     maxObjects = 40,
     maxPoints = 20,
     expectedWorkspace = null,
+    expectedReceipt = null,
     signal,
     timeoutMs,
   }) {
@@ -519,6 +520,7 @@ export class AdsContextProvider {
           maxPages,
           maxObjects,
           maxPoints,
+          expectedReceipt,
         })
 
         const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
@@ -538,7 +540,8 @@ export class AdsContextProvider {
 
   /**
    * Perform a bounded, read-only L1 `.ds` simulation dataset read inside the
-   * bound workspace (`data/<name>.ds`).
+   * bound workspace (`data/<name>.ds`), optionally verifying run provenance and
+   * computing deterministic 1-D AC/SP frequency-sweep metrics.
    */
   async readDatasetContents({
     datasetName,
@@ -547,6 +550,18 @@ export class AdsContextProvider {
     maxPoints = 25,
     maxBlocks = 4,
     expectedWorkspace = null,
+    expectedReceipt = null,
+    metricVariable = null,
+    condition = null,
+    targetFreqsHz = null,
+    representation = 'auto',
+    alreadyDb = false,
+    referenceMode = 'low_freq',
+    referenceFreqHz = null,
+    cutoffDropDb = 3.0,
+    interp = 'linear',
+    maxFileBytes = 64 * 1024 * 1024,
+    maxRows = 250000,
     signal,
     timeoutMs,
   }) {
@@ -569,6 +584,18 @@ export class AdsContextProvider {
           variables,
           maxPoints,
           maxBlocks,
+          expectedReceipt,
+          metricVariable,
+          condition,
+          targetFreqsHz,
+          representation,
+          alreadyDb,
+          referenceMode,
+          referenceFreqHz,
+          cutoffDropDb,
+          interp,
+          maxFileBytes,
+          maxRows,
         })
 
         const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })

@@ -1068,6 +1068,340 @@ const PY_SCHEMATIC_STATE_FINGERPRINT_HELPER = `
             }
 `
 
+const PY_RESULT_PROVENANCE_HELPER = `
+    def _capture_dataset_file_identity(ds_path, max_hash_bytes=16 * 1024 * 1024):
+        if ds_path is None:
+            return None
+        try:
+            if not ds_path.exists():
+                return None
+            st = ds_path.stat()
+            out = {
+                "file_name": ds_path.name,
+                "file_size": int(st.st_size),
+                "mtime_ns": str(int(st.st_mtime_ns)),
+                "file_sha256": None,
+            }
+            if st.st_size <= max_hash_bytes:
+                h = hashlib.sha256()
+                with open(ds_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                out["file_sha256"] = h.hexdigest()
+            else:
+                out["sha_skipped"] = "file_too_large"
+            return out
+        except Exception as exc:
+            return {"file_name": ds_path.name, "error": str(exc)}
+
+    def _open_design_for_read(lib_name, cell_name, view_name):
+        if bool(de.is_pde_app()):
+            wtypes = [
+                getattr(app.WindowType, "SCHEMATIC_WINDOW", None),
+                getattr(app.WindowType, "LAYOUT_WINDOW", None),
+            ]
+            for wt in wtypes:
+                if wt is None:
+                    continue
+                for w in app.find_windows_by_type(wt):
+                    if bool(w.is_valid()) and bool(app.is_design_window(w)):
+                        wd = app.get_design_in_uu_from_window(w)
+                        if (
+                            str(wd.lib_name) == lib_name
+                            and str(wd.cell_name) == cell_name
+                            and str(wd.view_name) == view_name
+                        ):
+                            return wd, bool(ael.call.db_design_is_modified(wd)), "live_editor"
+        if bool(de.cellview_exists(lib_name, cell_name, view_name)):
+            d = de.db_uu.open_design((lib_name, cell_name, view_name), de.db.DesignMode.READ_ONLY)
+            return d, False, "saved_db"
+        return None, False, "not_found"
+
+    def _compute_hierarchy_fingerprint(root_dsn, max_cells=16, max_depth=4):
+        try:
+            open_writable = set()
+            if hasattr(de, "get_open_writable_library_names"):
+                open_writable = set(str(x) for x in de.get_open_writable_library_names())
+        except Exception:
+            open_writable = set()
+
+        def _is_ws_lib(lib_n):
+            if not lib_n:
+                return False
+            if lib_n in open_writable:
+                return True
+            if hasattr(de, "is_open_library_in_workspace"):
+                try:
+                    return bool(de.is_open_library_in_workspace(lib_n))
+                except Exception:
+                    return False
+            return False
+
+        visited = set()
+        root_key = (str(root_dsn.lib_name), str(root_dsn.cell_name), str(root_dsn.view_name))
+        visited.add(root_key)
+        queue = [(root_dsn, 0)]
+        child_entries = []
+        complete = True
+        incomplete_reason = None
+
+        while queue:
+            cur_dsn, depth = queue.pop(0)
+            for inst in list(getattr(cur_dsn, "instances", [])):
+                m_lib = str(getattr(inst, "library_name", "") or "")
+                m_cell = str(getattr(inst, "cell_name", "") or "")
+                if not _is_ws_lib(m_lib) or not m_cell:
+                    continue
+                if not bool(de.cellview_exists(m_lib, m_cell, "schematic")):
+                    continue
+                ckey = (m_lib, m_cell, "schematic")
+                if ckey in visited:
+                    continue
+                if depth + 1 > max_depth:
+                    complete = False
+                    incomplete_reason = "hierarchy_depth_limit_exceeded"
+                    continue
+                if len(visited) >= max_cells:
+                    complete = False
+                    incomplete_reason = "hierarchy_cell_limit_exceeded"
+                    break
+                visited.add(ckey)
+                sub_dsn, sub_mod, sub_prov = _open_design_for_read(m_lib, m_cell, "schematic")
+                if sub_dsn is None:
+                    complete = False
+                    incomplete_reason = "subcell_unreadable"
+                    continue
+                sub_fp = _compute_schematic_fingerprint(sub_dsn, sub_mod)
+                if not sub_fp.get("ok"):
+                    complete = False
+                    incomplete_reason = sub_fp.get("reason_code", "subcell_fingerprint_incomplete")
+                    continue
+                child_entries.append({
+                    "library": m_lib,
+                    "cell": m_cell,
+                    "view": "schematic",
+                    "provenance": sub_prov,
+                    "fingerprint_sha256": sub_fp["fingerprint_sha256"],
+                })
+                queue.append((sub_dsn, depth + 1))
+
+        child_entries.sort(key=lambda x: (x["library"], x["cell"], x["view"]))
+        h_canon = json.dumps(child_entries, separators=(",", ":"), sort_keys=True)
+        return {
+            "hierarchy_sha256": hashlib.sha256(h_canon.encode("utf-8")).hexdigest(),
+            "hierarchy_complete": complete,
+            "incomplete_reason": incomplete_reason,
+            "child_count": len(child_entries),
+            "children": child_entries,
+        }
+
+    def _discover_candidate_designs(stem):
+        candidates = {}
+        if bool(de.is_pde_app()):
+            for wt_name in ("SCHEMATIC_WINDOW", "LAYOUT_WINDOW"):
+                wt = getattr(app.WindowType, wt_name, None)
+                if wt is None:
+                    continue
+                for dw in app.find_windows_by_type(wt):
+                    if bool(dw.is_valid()) and bool(app.is_design_window(dw)):
+                        dd = app.get_design_in_uu_from_window(dw)
+                        if str(dd.cell_name) == stem:
+                            k = (str(dd.lib_name), str(dd.cell_name), str(dd.view_name))
+                            candidates[k] = {
+                                "library": k[0],
+                                "cell": k[1],
+                                "view": k[2],
+                                "open_in_editor": True,
+                            }
+        try:
+            libs = list(de.get_open_writable_library_names()) if hasattr(de, "get_open_writable_library_names") else []
+        except Exception:
+            libs = []
+        for lib_n in libs:
+            for view_n in ("schematic", "layout"):
+                try:
+                    if bool(de.cellview_exists(str(lib_n), stem, view_n)):
+                        k = (str(lib_n), stem, view_n)
+                        if k not in candidates:
+                            candidates[k] = {
+                                "library": k[0],
+                                "cell": k[1],
+                                "view": k[2],
+                                "open_in_editor": False,
+                            }
+                except Exception:
+                    continue
+        return sorted(candidates.values(), key=lambda c: (c["library"], c["cell"], c["view"]))
+
+    def _resolve_dataset_provenance(ws, stem, ds_path, expected_receipt=None):
+        ident = _capture_identity(ws)
+        ds_id = _capture_dataset_file_identity(ds_path)
+        candidates = _discover_candidate_designs(stem)
+
+        if expected_receipt is not None:
+            rcpt_ws_hash = expected_receipt.get("workspace_path_sha256")
+            rcpt_ds_id = expected_receipt.get("dataset_identity") or {}
+            ds_match = True
+            mismatch_reason = None
+            if rcpt_ws_hash and rcpt_ws_hash != ident["workspace_path_sha256"]:
+                ds_match = False
+                mismatch_reason = "workspace_path_mismatch"
+            elif expected_receipt.get("run_status") != "completed":
+                ds_match = False
+                mismatch_reason = "run_not_completed"
+            elif ds_id is None or ds_id.get("error"):
+                ds_match = False
+                mismatch_reason = "dataset_file_unavailable"
+            else:
+                if rcpt_ds_id.get("file_size") is not None and ds_id.get("file_size") != rcpt_ds_id.get("file_size"):
+                    ds_match = False
+                    mismatch_reason = "dataset_modified_since_receipt"
+                elif rcpt_ds_id.get("mtime_ns") is not None and str(ds_id.get("mtime_ns")) != str(rcpt_ds_id.get("mtime_ns")):
+                    ds_match = False
+                    mismatch_reason = "dataset_modified_since_receipt"
+                elif rcpt_ds_id.get("file_sha256") and ds_id.get("file_sha256") and ds_id.get("file_sha256") != rcpt_ds_id.get("file_sha256"):
+                    ds_match = False
+                    mismatch_reason = "dataset_modified_since_receipt"
+
+            if not ds_match:
+                fallback_status = "source_candidate" if len(candidates) == 1 else "source_unknown"
+                fallback_method = "name_match" if len(candidates) == 1 else ("ambiguous" if len(candidates) > 1 else "none")
+                return {
+                    "source_status": fallback_status,
+                    "freshness_status": "stale" if mismatch_reason == "dataset_modified_since_receipt" else "unknown",
+                    "match_method": fallback_method,
+                    "provenance_reason": mismatch_reason,
+                    "dataset_identity": ds_id,
+                    "verified_design": None,
+                    "candidate_designs": candidates,
+                    "receipt_id": expected_receipt.get("receipt_id"),
+                }
+
+            inp = expected_receipt.get("input_design") or {}
+            inp_dsn, inp_mod, inp_prov = _open_design_for_read(
+                str(inp.get("library", "")),
+                str(inp.get("cell", "")),
+                str(inp.get("view", "schematic")),
+            )
+            if inp_dsn is None:
+                return {
+                    "source_status": "source_verified",
+                    "freshness_status": "unknown",
+                    "match_method": "run_receipt",
+                    "provenance_reason": "input_design_unavailable",
+                    "dataset_identity": ds_id,
+                    "verified_design": inp,
+                    "candidate_designs": candidates,
+                    "receipt_id": expected_receipt.get("receipt_id"),
+                }
+            live_fp = _compute_schematic_fingerprint(inp_dsn, inp_mod)
+            if not live_fp.get("ok"):
+                return {
+                    "source_status": "source_verified",
+                    "freshness_status": "unknown",
+                    "match_method": "run_receipt",
+                    "provenance_reason": live_fp.get("reason_code", "state_fingerprint_incomplete"),
+                    "dataset_identity": ds_id,
+                    "verified_design": inp,
+                    "candidate_designs": candidates,
+                    "receipt_id": expected_receipt.get("receipt_id"),
+                }
+            if live_fp["fingerprint_sha256"] != expected_receipt.get("input_fingerprint_sha256"):
+                return {
+                    "source_status": "source_verified",
+                    "freshness_status": "stale",
+                    "match_method": "run_receipt",
+                    "provenance_reason": "schematic_changed_since_run",
+                    "input_provenance": inp_prov,
+                    "dataset_identity": ds_id,
+                    "verified_design": inp,
+                    "candidate_designs": candidates,
+                    "receipt_id": expected_receipt.get("receipt_id"),
+                }
+            live_hier = _compute_hierarchy_fingerprint(inp_dsn)
+            rcpt_hier_sha = expected_receipt.get("input_hierarchy_sha256")
+            rcpt_hier_complete = bool(expected_receipt.get("input_hierarchy_complete", False))
+            if rcpt_hier_sha is not None and live_hier["hierarchy_sha256"] != rcpt_hier_sha:
+                return {
+                    "source_status": "source_verified",
+                    "freshness_status": "stale",
+                    "match_method": "run_receipt",
+                    "provenance_reason": "hierarchy_changed_since_run",
+                    "input_provenance": inp_prov,
+                    "dataset_identity": ds_id,
+                    "verified_design": inp,
+                    "candidate_designs": candidates,
+                    "receipt_id": expected_receipt.get("receipt_id"),
+                }
+            if not live_hier["hierarchy_complete"] or not rcpt_hier_complete:
+                return {
+                    "source_status": "source_verified",
+                    "freshness_status": "unknown",
+                    "match_method": "run_receipt",
+                    "provenance_reason": live_hier.get("incomplete_reason") or "hierarchy_coverage_incomplete",
+                    "input_provenance": inp_prov,
+                    "hierarchy_coverage": {
+                        "complete": False,
+                        "child_count": live_hier["child_count"],
+                    },
+                    "dataset_identity": ds_id,
+                    "verified_design": inp,
+                    "candidate_designs": candidates,
+                    "receipt_id": expected_receipt.get("receipt_id"),
+                }
+            return {
+                "source_status": "source_verified",
+                "freshness_status": "freshness_matched",
+                "match_method": "run_receipt",
+                "provenance_reason": "receipt_and_input_fingerprint_matched",
+                "input_provenance": inp_prov,
+                "hierarchy_coverage": {
+                    "complete": True,
+                    "child_count": live_hier["child_count"],
+                },
+                "dataset_identity": ds_id,
+                "verified_design": inp,
+                "candidate_designs": candidates,
+                "receipt_id": expected_receipt.get("receipt_id"),
+            }
+
+        if len(candidates) == 1:
+            return {
+                "source_status": "source_candidate",
+                "freshness_status": "unknown",
+                "match_method": "name_match",
+                "provenance_reason": "name_match_only_no_run_receipt",
+                "dataset_identity": ds_id,
+                "verified_design": None,
+                "candidate_designs": candidates,
+                "receipt_id": None,
+            }
+        if len(candidates) > 1:
+            return {
+                "source_status": "source_unknown",
+                "freshness_status": "unknown",
+                "match_method": "ambiguous",
+                "provenance_reason": "multiple_candidate_designs",
+                "dataset_identity": ds_id,
+                "verified_design": None,
+                "candidate_designs": candidates,
+                "receipt_id": None,
+            }
+        return {
+            "source_status": "source_unknown",
+            "freshness_status": "unknown",
+            "match_method": "none",
+            "provenance_reason": "no_run_receipt_or_matching_design",
+            "dataset_identity": ds_id,
+            "verified_design": None,
+            "candidate_designs": [],
+            "receipt_id": None,
+        }
+`
+
 /**
  * Build a strictly read-only precondition & current-value inspection query for
  * minting a bounded M5/M7A schematic edit or save plan against the live active
@@ -1804,6 +2138,7 @@ export function buildBoundedDdsReadQuery({
   maxPages = 3,
   maxObjects = 60,
   maxPoints = 20,
+  expectedReceipt = null,
 }) {
   const argsJson = JSON.stringify({
     expected_workspace: expectedWorkspace,
@@ -1818,12 +2153,16 @@ export function buildBoundedDdsReadQuery({
     max_pages: Math.max(1, Math.min(20, Number(maxPages) || 3)),
     max_objects: Math.max(1, Math.min(150, Number(maxObjects) || 60)),
     max_points: Math.max(2, Math.min(100, Number(maxPoints) || 20)),
+    expected_receipt: expectedReceipt ?? null,
   })
 
   return `def _edactx_l1_dds():
+    import hashlib
     import json
     import math
     import os
+    import re
+    import socket
     from pathlib import Path
     from keysight.ads.de import app
 
@@ -1831,6 +2170,8 @@ export function buildBoundedDdsReadQuery({
     def _emit(payload):
         print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
 ${PY_DDS_DATA_HELPERS}
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
+${PY_RESULT_PROVENANCE_HELPER}
     if not bool(de.workspace_is_open()):
         _emit({"ok": False, "reason_code": "no_open_workspace"})
         return
@@ -2173,6 +2514,40 @@ finally:
     result["workspace"] = ws_name
     result["file_name"] = target_file
     result["provenance"] = provenance
+
+    # Extract per-trace dataset references (e.g. "ds_alias..S(2,1)" or default_dataset fallback)
+    def_ds = result.get("default_dataset")
+    aliases = result.get("dataset_aliases") or {}
+    referenced_datasets = set()
+    if def_ds:
+        referenced_datasets.add(def_ds)
+    for pg in result.get("pages", []):
+        for item in pg.get("items", []):
+            for tr in item.get("traces", []):
+                expr = str(tr.get("expression") or "")
+                m_refs = re.findall(r"([A-Za-z_][A-Za-z0-9_-]*)\\.\\.", expr)
+                if m_refs:
+                    resolved_refs = [aliases.get(r, r) for r in m_refs]
+                    tr["dataset_refs"] = sorted(set(resolved_refs))
+                    for rr in resolved_refs:
+                        referenced_datasets.add(rr)
+                elif def_ds:
+                    tr["dataset_refs"] = [def_ds]
+
+    primary_ds = def_ds or (sorted(referenced_datasets)[0] if len(referenced_datasets) == 1 else target_stem)
+    ds_cand_data = (ws_path / "data" / f"{primary_ds}.ds").resolve()
+    ds_cand_root = (ws_path / f"{primary_ds}.ds").resolve()
+    primary_ds_path = ds_cand_data if ds_cand_data.exists() else (ds_cand_root if ds_cand_root.exists() else None)
+    if primary_ds_path is not None:
+        try:
+            primary_ds_path.relative_to(ws_path.resolve())
+        except Exception:
+            primary_ds_path = None
+
+    prov_assoc = _resolve_dataset_provenance(ws, primary_ds, primary_ds_path, cfg.get("expected_receipt"))
+    prov_assoc["referenced_datasets"] = sorted(referenced_datasets)
+    prov_assoc["multiple_datasets_referenced"] = len(referenced_datasets) > 1
+    result["provenance_association"] = prov_assoc
     _emit(result)
 
 try:
@@ -2194,12 +2569,35 @@ export function buildBoundedDatasetReadQuery({
   variables = null,
   maxPoints = 25,
   maxBlocks = 4,
+  expectedReceipt = null,
+  metricVariable = null,
+  condition = null,
+  targetFreqsHz = null,
+  representation = 'auto',
+  alreadyDb = false,
+  referenceMode = 'low_freq',
+  referenceFreqHz = null,
+  cutoffDropDb = 3.0,
+  interp = 'linear',
+  maxFileBytes = 64 * 1024 * 1024,
+  maxRows = 250000,
 }) {
   const varsList = Array.isArray(variables)
     ? variables.map((v) => String(v).trim()).filter(Boolean)
     : typeof variables === 'string' && variables.trim()
       ? variables.split(',').map((v) => v.trim()).filter(Boolean)
       : []
+
+  const freqTargets = Array.isArray(targetFreqsHz)
+    ? targetFreqsHz.map((x) => Number(x)).filter((x) => Number.isFinite(x)).slice(0, 16)
+    : []
+
+  const repNorm = ['auto', 'complex_voltage_ratio', 'complex_s_param', 'linear_mag', 'power_linear', 'db20', 'db10', 'real'].includes(representation)
+    ? representation
+    : 'auto'
+
+  const refModeNorm = ['low_freq', 'peak', 'at_freq'].includes(referenceMode) ? referenceMode : 'low_freq'
+  const interpNorm = interp === 'exact_only' ? 'exact_only' : 'linear'
 
   const argsJson = JSON.stringify({
     expected_workspace: expectedWorkspace,
@@ -2210,13 +2608,36 @@ export function buildBoundedDatasetReadQuery({
     variables: varsList,
     max_points: Math.max(2, Math.min(200, Number(maxPoints) || 25)),
     max_blocks: Math.max(1, Math.min(16, Number(maxBlocks) || 4)),
+    expected_receipt: expectedReceipt ?? null,
+    metric_variable: metricVariable !== null && metricVariable !== undefined && String(metricVariable).trim() !== ''
+      ? String(metricVariable).trim()
+      : null,
+    condition: condition && typeof condition === 'object' && !Array.isArray(condition) ? condition : null,
+    target_freqs_hz: freqTargets,
+    representation: repNorm,
+    already_db: Boolean(alreadyDb),
+    reference_mode: refModeNorm,
+    reference_freq_hz: referenceFreqHz !== null && referenceFreqHz !== undefined && Number.isFinite(Number(referenceFreqHz))
+      ? Number(referenceFreqHz)
+      : null,
+    cutoff_drop_db: Number.isFinite(Number(cutoffDropDb)) && Number(cutoffDropDb) > 0
+      ? Number(cutoffDropDb)
+      : 3.0,
+    interp: interpNorm,
+    max_file_bytes: Math.max(1024, Math.min(512 * 1024 * 1024, Number(maxFileBytes) || 64 * 1024 * 1024)),
+    max_rows: Math.max(10, Math.min(2000000, Number(maxRows) || 250000)),
   })
 
   return `def _edactx_l1_dataset():
+    import hashlib
     import json
     import math
+    import os
+    import re
+    import socket
     from pathlib import Path
     from keysight.ads import dataset
+    from keysight.ads.de import app
 
     cfg = json.loads(${JSON.stringify(argsJson)})
     def _emit(payload):
@@ -2242,15 +2663,429 @@ export function buildBoundedDatasetReadQuery({
         if isinstance(v, float):
             return _safe_float(v)
         if isinstance(v, complex) or (hasattr(v, "real") and hasattr(v, "imag") and not isinstance(v, (int, float, bool))):
-            re = _safe_float(v.real)
-            im = _safe_float(v.imag)
-            mag = _safe_float(abs(v)) if (re is not None and im is not None) else None
-            ang = _safe_float(math.degrees(math.atan2(im, re))) if (re is not None and im is not None) else None
-            entry = {"re": re, "im": im, "mag": mag, "phase_deg": ang}
+            re_v = _safe_float(v.real)
+            im_v = _safe_float(v.imag)
+            mag = _safe_float(abs(v)) if (re_v is not None and im_v is not None) else None
+            ang = _safe_float(math.degrees(math.atan2(im_v, re_v))) if (re_v is not None and im_v is not None) else None
+            entry = {"re": re_v, "im": im_v, "mag": mag, "phase_deg": ang}
             if mag is not None and mag > 0:
                 entry["db20"] = _safe_float(20.0 * math.log10(mag))
             return entry
         return str(v)
+
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
+${PY_RESULT_PROVENANCE_HELPER}
+
+    def _compute_1d_freq_metrics(df, index_names, vb_meta, cfg):
+        dep_var = cfg["metric_variable"]
+        all_cols = [str(c) for c in df.columns]
+        if dep_var not in all_cols:
+            return {"ok": False, "reason_code": "dataset_variable_not_found", "available_columns": all_cols[:32]}
+
+        # Identify frequency axis & outer sweep axes
+        ivars_meta = vb_meta.get("ivars") or []
+        freq_var = None
+        for iv in ivars_meta:
+            flags = str(iv.get("flags", "")).lower()
+            if "frequency" in flags or str(iv.get("name", "")).lower() == "freq":
+                freq_var = str(iv["name"])
+                break
+        if freq_var is None:
+            for c in index_names:
+                if c.lower() == "freq" or "freq" in c.lower():
+                    freq_var = c
+                    break
+        if freq_var is None and len(index_names) == 1:
+            freq_var = index_names[0]
+        if freq_var is None or freq_var not in all_cols:
+            return {"ok": False, "reason_code": "unsupported_independent_variable", "index_columns": index_names}
+
+        outer_vars = [c for c in index_names if c != freq_var]
+        sub_df = df
+        condition_applied = {}
+
+        if outer_vars:
+            cond_req = cfg.get("condition")
+            # Validate condition keys
+            if cond_req:
+                unknown_keys = [k for k in cond_req.keys() if k not in outer_vars]
+                if unknown_keys:
+                    return {
+                        "ok": False,
+                        "reason_code": "invalid_sweep_condition",
+                        "unknown_variables": unknown_keys,
+                        "outer_sweep_variables": outer_vars,
+                    }
+                for ok_var, target_val in cond_req.items():
+                    col_vals = list(sub_df[ok_var])
+                    keep_idx = []
+                    t_num = _safe_float(target_val)
+                    for i, rv in enumerate(col_vals):
+                        r_num = _safe_float(rv)
+                        if t_num is not None and r_num is not None:
+                            if math.isclose(r_num, t_num, rel_tol=1e-9, abs_tol=1e-18):
+                                keep_idx.append(i)
+                        elif str(rv) == str(target_val):
+                            keep_idx.append(i)
+                    if not keep_idx:
+                        # Build bounded sample of available outer conditions from original df
+                        avail = []
+                        seen_c = set()
+                        for r_i in range(len(df)):
+                            tup = tuple(_serialize_val(df[ov].iloc[r_i]) for ov in outer_vars)
+                            ktup = json.dumps(tup)
+                            if ktup not in seen_c:
+                                seen_c.add(ktup)
+                                avail.append({ov: tup[idx] for idx, ov in enumerate(outer_vars)})
+                                if len(avail) >= 12:
+                                    break
+                        return {
+                            "ok": False,
+                            "reason_code": "sweep_condition_not_found",
+                            "requested_condition": cond_req,
+                            "outer_sweep_variables": outer_vars,
+                            "sample_conditions": avail,
+                        }
+                    sub_df = sub_df.iloc[keep_idx]
+
+            # Verify whether the remaining outer sweep variables resolve to a single condition
+            distinct_conds = []
+            seen_conds = set()
+            for r_i in range(len(sub_df)):
+                c_obj = {ov: _serialize_val(sub_df[ov].iloc[r_i]) for ov in outer_vars}
+                c_key = json.dumps(c_obj, sort_keys=True)
+                if c_key not in seen_conds:
+                    seen_conds.add(c_key)
+                    distinct_conds.append(c_obj)
+                    if len(distinct_conds) >= 12 and len(seen_conds) > 12:
+                        break
+            if len(distinct_conds) > 1:
+                return {
+                    "ok": False,
+                    "reason_code": "ambiguous_sweep_condition",
+                    "outer_sweep_variables": outer_vars,
+                    "missing_variables": [ov for ov in outer_vars if not cond_req or ov not in cond_req],
+                    "distinct_condition_count": len(seen_conds),
+                    "sample_conditions": distinct_conds[:12],
+                }
+            if len(distinct_conds) == 1:
+                condition_applied = distinct_conds[0]
+
+        freqs_raw = list(sub_df[freq_var])
+        vals_raw = list(sub_df[dep_var])
+        total_slice_rows = len(freqs_raw)
+        if total_slice_rows == 0:
+            return {"ok": False, "reason_code": "no_valid_data"}
+
+        is_cpx_col = "complex" in str(getattr(sub_df[dep_var], "dtype", "")).lower()
+        nan_count = 0
+        inf_count = 0
+        non_pos_count = 0
+        valid_pts = []
+
+        for f_raw, y_raw in zip(freqs_raw, vals_raw):
+            try:
+                ff = float(f_raw)
+                if math.isnan(ff):
+                    nan_count += 1
+                    continue
+                if math.isinf(ff):
+                    inf_count += 1
+                    continue
+            except Exception:
+                nan_count += 1
+                continue
+
+            if is_cpx_col or (hasattr(y_raw, "real") and hasattr(y_raw, "imag") and not isinstance(y_raw, (int, float, bool))):
+                try:
+                    ry = float(y_raw.real)
+                    iy = float(y_raw.imag)
+                    if math.isnan(ry) or math.isnan(iy):
+                        nan_count += 1
+                        continue
+                    if math.isinf(ry) or math.isinf(iy):
+                        inf_count += 1
+                        continue
+                    valid_pts.append((ff, complex(ry, iy), True))
+                except Exception:
+                    nan_count += 1
+                    continue
+            else:
+                try:
+                    fy = float(y_raw)
+                    if math.isnan(fy):
+                        nan_count += 1
+                        continue
+                    if math.isinf(fy):
+                        inf_count += 1
+                        continue
+                    valid_pts.append((ff, fy, False))
+                except Exception:
+                    nan_count += 1
+                    continue
+
+        if not valid_pts:
+            return {
+                "ok": False,
+                "reason_code": "no_valid_data",
+                "data_validity": {"total_slice_rows": total_slice_rows, "valid_count": 0, "nan_count": nan_count, "inf_count": inf_count},
+            }
+
+        # Check monotonic strictly increasing frequencies
+        seen_freqs = set()
+        dup_count = 0
+        sorted_monotonic = True
+        prev_f = None
+        for f_v, _, _ in valid_pts:
+            if f_v in seen_freqs:
+                dup_count += 1
+            seen_freqs.add(f_v)
+            if prev_f is not None and f_v <= prev_f:
+                sorted_monotonic = False
+            prev_f = f_v
+
+        if not sorted_monotonic or dup_count > 0:
+            return {
+                "ok": False,
+                "reason_code": "unsorted_or_duplicate_frequency",
+                "domain": {
+                    "indep_var": freq_var,
+                    "sample_count": len(valid_pts),
+                    "sorted_monotonic": sorted_monotonic,
+                    "duplicate_indep_count": dup_count,
+                },
+                "data_validity": {"total_slice_rows": total_slice_rows, "valid_count": len(valid_pts), "nan_count": nan_count, "inf_count": inf_count},
+            }
+
+        # Determine amplitude vs power vs already-dB scaling
+        rep = cfg["representation"]
+        var_looks_db = bool(cfg["already_db"]) or bool(re.search(r"(^|[^a-zA-Z])d[bB]($|\\(|[^a-zA-Z])", dep_var))
+        any_cpx = any(item[2] for item in valid_pts)
+
+        if rep in ("db20", "db10") and not any_cpx and cfg["already_db"]:
+            scale_mode = "already_db"
+            is_already_db = True
+        elif not any_cpx and var_looks_db and rep == "auto":
+            scale_mode = "already_db"
+            is_already_db = True
+        elif any_cpx:
+            is_already_db = False
+            if rep == "linear_mag":
+                scale_mode = "linear_magnitude"
+            else:
+                scale_mode = "amplitude_db20"
+        else:
+            is_already_db = False
+            if rep == "power_linear":
+                scale_mode = "power_db10"
+            elif rep == "real":
+                scale_mode = "linear_real"
+            elif rep == "db10":
+                scale_mode = "power_db10"
+            else:
+                scale_mode = "amplitude_db20"
+
+        def _val_to_db(raw_v, is_c):
+            nonlocal non_pos_count
+            if is_already_db:
+                return float(raw_v), float(raw_v)
+            if is_c:
+                mag = abs(raw_v)
+                if mag <= 0.0:
+                    non_pos_count += 1
+                    return None, mag
+                return 20.0 * math.log10(mag), mag
+            fv = float(raw_v)
+            if scale_mode == "power_db10":
+                if fv <= 0.0:
+                    non_pos_count += 1
+                    return None, fv
+                return 10.0 * math.log10(fv), fv
+            if scale_mode == "linear_real":
+                return None, fv
+            # amplitude_db20 on real scalar
+            av = abs(fv)
+            if av <= 0.0:
+                non_pos_count += 1
+                return None, fv
+            return 20.0 * math.log10(av), fv
+
+        db_series = []
+        mag_or_val_series = []
+        for idx_p, (f_v, raw_v, is_c) in enumerate(valid_pts):
+            db_v, lin_v = _val_to_db(raw_v, is_c)
+            db_series.append(db_v)
+            mag_or_val_series.append(lin_v)
+
+        # Peak and minimum from full-resolution valid samples
+        # Compare on dB where defined, else linear value
+        use_db_for_extrema = any(x is not None for x in db_series) and scale_mode != "linear_real"
+        extrema_vals = [(i, db_series[i] if use_db_for_extrema else mag_or_val_series[i]) for i in range(len(valid_pts))]
+        extrema_clean = [(i, v) for i, v in extrema_vals if v is not None]
+
+        peak_info = None
+        min_info = None
+        if extrema_clean:
+            pk_i, _ = max(extrema_clean, key=lambda kv: kv[1])
+            mn_i, _ = min(extrema_clean, key=lambda kv: kv[1])
+            peak_info = {
+                "freq_hz": valid_pts[pk_i][0],
+                "index": pk_i,
+                "value": _serialize_val(valid_pts[pk_i][1]),
+                "db": _safe_float(db_series[pk_i]),
+                "exact_sample": True,
+            }
+            min_info = {
+                "freq_hz": valid_pts[mn_i][0],
+                "index": mn_i,
+                "value": _serialize_val(valid_pts[mn_i][1]),
+                "db": _safe_float(db_series[mn_i]),
+                "exact_sample": True,
+            }
+
+        def _lookup_freq(f_req):
+            f_min = valid_pts[0][0]
+            f_max = valid_pts[-1][0]
+            if f_req < f_min - 1e-18 or f_req > f_max + 1e-18:
+                return {"freq_hz": f_req, "in_domain": False, "method": "out_of_domain", "domain_hz": [f_min, f_max]}
+            for i, (fv, rv, is_c) in enumerate(valid_pts):
+                if math.isclose(fv, f_req, rel_tol=1e-12, abs_tol=1e-18):
+                    return {
+                        "freq_hz": fv,
+                        "requested_freq_hz": f_req,
+                        "in_domain": True,
+                        "method": "exact_sample",
+                        "value": _serialize_val(rv),
+                        "db": _safe_float(db_series[i]),
+                    }
+            if cfg["interp"] == "exact_only":
+                # find bracketing samples
+                for i in range(len(valid_pts) - 1):
+                    if valid_pts[i][0] < f_req < valid_pts[i + 1][0]:
+                        return {
+                            "freq_hz": f_req,
+                            "in_domain": True,
+                            "method": "exact_sample_not_found",
+                            "nearest_freqs_hz": [valid_pts[i][0], valid_pts[i + 1][0]],
+                        }
+            # Linear interpolation (no extrapolation)
+            for i in range(len(valid_pts) - 1):
+                f0, y0, is_c0 = valid_pts[i]
+                f1, y1, _ = valid_pts[i + 1]
+                if f0 <= f_req <= f1:
+                    t = (f_req - f0) / (f1 - f0)
+                    y_interp = y0 + t * (y1 - y0)
+                    db_interp, _ = _val_to_db(y_interp, is_c0)
+                    return {
+                        "freq_hz": f_req,
+                        "in_domain": True,
+                        "method": "linear_interpolated",
+                        "bracket_freqs_hz": [f0, f1],
+                        "value": _serialize_val(y_interp),
+                        "db": _safe_float(db_interp),
+                    }
+            return {"freq_hz": f_req, "in_domain": False, "method": "out_of_domain"}
+
+        # Reference & -cutoff_drop_db crossing
+        ref_info = None
+        crossing_info = None
+        if use_db_for_extrema:
+            rmode = cfg["reference_mode"]
+            if rmode == "peak" and peak_info is not None and peak_info["db"] is not None:
+                ref_info = {"mode": "peak", "freq_hz": peak_info["freq_hz"], "value_db": peak_info["db"], "exact_sample": True}
+            elif rmode == "at_freq" and cfg.get("reference_freq_hz") is not None:
+                lk = _lookup_freq(cfg["reference_freq_hz"])
+                if lk.get("in_domain") and lk.get("db") is not None:
+                    ref_info = {"mode": "at_freq", "freq_hz": lk["freq_hz"], "value_db": lk["db"], "method": lk["method"]}
+                else:
+                    ref_info = {"mode": "at_freq", "error": lk.get("method", "out_of_domain"), "value_db": None}
+            else:
+                if db_series[0] is not None:
+                    ref_info = {"mode": "low_freq", "freq_hz": valid_pts[0][0], "value_db": _safe_float(db_series[0]), "exact_sample": True}
+
+            if ref_info and ref_info.get("value_db") is not None:
+                drop_db = float(cfg["cutoff_drop_db"])
+                target_db = ref_info["value_db"] - drop_db
+                crossings = []
+                for i in range(len(valid_pts)):
+                    yi = db_series[i]
+                    if yi is None:
+                        continue
+                    if math.isclose(yi, target_db, rel_tol=0.0, abs_tol=1e-12):
+                        crossings.append({
+                            "freq_hz": valid_pts[i][0],
+                            "method": "exact_sample",
+                            "value_db": _safe_float(yi),
+                            "direction": "exact",
+                        })
+                    elif i + 1 < len(valid_pts):
+                        y_next = db_series[i + 1]
+                        if y_next is not None and (yi - target_db) * (y_next - target_db) < 0.0:
+                            f0 = valid_pts[i][0]
+                            f1 = valid_pts[i + 1][0]
+                            f_cross = f0 + (target_db - yi) * (f1 - f0) / (y_next - yi)
+                            crossings.append({
+                                "freq_hz": _safe_float(f_cross),
+                                "method": "linear_interp_freq_db",
+                                "bracket_freqs_hz": [f0, f1],
+                                "direction": "falling" if y_next < yi else "rising",
+                            })
+                no_reason = None
+                if not crossings:
+                    clean_dbs = [d for d in db_series if d is not None]
+                    if clean_dbs and all(d > target_db for d in clean_dbs):
+                        no_reason = "never_drops_below_threshold"
+                    elif clean_dbs and all(d < target_db for d in clean_dbs):
+                        no_reason = "entirely_below_threshold"
+                    else:
+                        no_reason = "no_crossing_detected"
+                crossing_info = {
+                    "drop_db": drop_db,
+                    "target_db": _safe_float(target_db),
+                    "crossing_count": len(crossings),
+                    "multiple_crossings": len(crossings) > 1,
+                    "first_crossing": crossings[0] if crossings else None,
+                    "crossings": crossings[:16],
+                    "no_crossing_reason": no_reason,
+                }
+
+        freq_lookups = [_lookup_freq(ft) for ft in cfg["target_freqs_hz"]]
+
+        return {
+            "ok": True,
+            "variable": dep_var,
+            "is_complex": any_cpx,
+            "scale_mode": scale_mode,
+            "already_db": is_already_db,
+            "domain": {
+                "indep_var": freq_var,
+                "units": "Hz",
+                "f_min_hz": valid_pts[0][0],
+                "f_max_hz": valid_pts[-1][0],
+                "sample_count": len(valid_pts),
+                "sorted_monotonic": True,
+                "duplicate_indep_count": 0,
+                "condition_applied": condition_applied,
+            },
+            "data_validity": {
+                "total_slice_rows": total_slice_rows,
+                "valid_count": len(valid_pts),
+                "nan_count": nan_count,
+                "inf_count": inf_count,
+                "non_positive_mag_count": non_pos_count,
+            },
+            "method": {
+                "extrema_source": "full_resolution_slice",
+                "interpolation": cfg["interp"],
+                "extrapolation_allowed": False,
+                "amplitude_or_power": "already_db" if is_already_db else ("power_10log10" if scale_mode == "power_db10" else ("linear_real" if scale_mode == "linear_real" else "amplitude_20log10")),
+            },
+            "peak": peak_info,
+            "minimum": min_info,
+            "reference": ref_info,
+            "cutoff_crossing": crossing_info,
+            "freq_lookups": freq_lookups,
+        }
 
     if not bool(de.workspace_is_open()):
         _emit({"ok": False, "reason_code": "no_open_workspace"})
@@ -2282,6 +3117,19 @@ export function buildBoundedDatasetReadQuery({
         _emit({"ok": False, "reason_code": "dataset_not_found", "file_name": ds_file})
         return
 
+    ds_size = int(target_path.stat().st_size)
+    if ds_size > int(cfg["max_file_bytes"]):
+        _emit({
+            "ok": False,
+            "reason_code": "dataset_too_large_for_bounded_read",
+            "file_name": ds_file,
+            "file_size": ds_size,
+            "max_file_bytes": int(cfg["max_file_bytes"]),
+        })
+        return
+
+    prov_assoc = _resolve_dataset_provenance(ws, ds_stem, target_path, cfg.get("expected_receipt"))
+
     ds = dataset.open(target_path)
     all_blocks = [str(b) for b in getattr(ds, "varblock_names", [])]
     req_block = cfg["block_name"]
@@ -2296,20 +3144,87 @@ export function buildBoundedDatasetReadQuery({
     var_filter = set(cfg["variables"])
     max_pts = cfg["max_points"]
     blocks_out = []
+    metric_result = None
+
     for bname in selected_blocks:
         vb = ds[bname]
-        df_raw = vb.to_dataframe()
+        if hasattr(vb, "ivar_rows") and callable(vb.ivar_rows):
+            try:
+                pre_rows = len(vb.ivar_rows())
+                if pre_rows > int(cfg["max_rows"]):
+                    _emit({
+                        "ok": False,
+                        "reason_code": "dataset_block_too_large",
+                        "block_name": bname,
+                        "total_rows": pre_rows,
+                        "max_rows": int(cfg["max_rows"]),
+                        "provenance_association": prov_assoc,
+                    })
+                    return
+            except Exception:
+                pass
+
+        vb_meta = {"ivars": [], "dvars": []}
+        if hasattr(vb, "ivars"):
+            try:
+                vb_meta["ivars"] = [
+                    {"name": str(v.name), "flags": str((getattr(v, "attrs", {}) or {}).get("flags", ""))}
+                    for v in vb.ivars
+                ]
+            except Exception:
+                pass
+        if hasattr(vb, "dvars"):
+            try:
+                vb_meta["dvars"] = [str(v.name) for v in vb.dvars]
+            except Exception:
+                pass
+
+        # Use selective column loading when real ADS VariableBlock supports dvar_names
+        requested_dvars = None
+        if cfg["metric_variable"]:
+            if vb_meta["dvars"] and cfg["metric_variable"] not in vb_meta["dvars"] and not var_filter:
+                requested_dvars = None
+            elif not var_filter and vb_meta["dvars"] and cfg["metric_variable"] in vb_meta["dvars"]:
+                requested_dvars = [cfg["metric_variable"]]
+        elif var_filter and vb_meta["dvars"]:
+            matched_dv = [d for d in vb_meta["dvars"] if d in var_filter]
+            if matched_dv:
+                requested_dvars = matched_dv
+
+        try:
+            df_raw = vb.to_dataframe(dvar_names=requested_dvars) if requested_dvars is not None else vb.to_dataframe()
+        except TypeError:
+            df_raw = vb.to_dataframe()
+
         index_names = [str(n) for n in df_raw.index.names if n is not None]
         df = df_raw.reset_index()
+        total_rows = int(len(df))
+        if total_rows > int(cfg["max_rows"]):
+            _emit({
+                "ok": False,
+                "reason_code": "dataset_block_too_large",
+                "block_name": bname,
+                "total_rows": total_rows,
+                "max_rows": int(cfg["max_rows"]),
+                "provenance_association": prov_assoc,
+            })
+            return
+
+        if cfg["metric_variable"] and (req_block == bname or len(selected_blocks) == 1 or cfg["metric_variable"] in [str(c) for c in df.columns]):
+            if metric_result is None:
+                metric_result = _compute_1d_freq_metrics(df, index_names, vb_meta, cfg)
+                metric_result["block_name"] = bname
+
         all_cols = [str(c) for c in df.columns]
         if var_filter:
             keep_cols = [c for c in all_cols if c in index_names or c in var_filter]
             if not keep_cols:
                 keep_cols = all_cols
+        elif cfg["metric_variable"] and cfg["metric_variable"] in all_cols:
+            keep_cols = [c for c in all_cols if c in index_names or c == cfg["metric_variable"]]
         else:
             keep_cols = all_cols[:24]
 
-        total_rows = int(len(df))
         stats = {}
         for cname in keep_cols:
             series = df[cname]
@@ -2370,15 +3285,32 @@ export function buildBoundedDatasetReadQuery({
             "samples": samples,
         })
 
-    _emit({
+    if cfg["metric_variable"] and metric_result is not None and not metric_result.get("ok"):
+        _emit({
+            "ok": False,
+            "reason_code": metric_result.get("reason_code", "metric_computation_failed"),
+            "workspace": ws_name,
+            "dataset": ds_stem,
+            "file_name": ds_file,
+            "varblock_names": all_blocks,
+            "provenance_association": prov_assoc,
+            "metric_error": metric_result,
+        })
+        return
+
+    payload_out = {
         "ok": True,
         "workspace": ws_name,
         "dataset": ds_stem,
         "file_name": ds_file,
         "varblock_names": all_blocks,
         "blocks_truncated": req_block is None and len(all_blocks) > len(blocks_out),
+        "provenance_association": prov_assoc,
         "blocks": blocks_out,
-    })
+    }
+    if metric_result is not None:
+        payload_out["metric_analysis"] = metric_result
+    _emit(payload_out)
 
 try:
     _edactx_l1_dataset()
