@@ -398,6 +398,32 @@ export class EditPlanStore {
     return null
   }
 
+  listActiveSimulations() {
+    const out = []
+    for (const r of this.#plans.values()) {
+      if (r.planKind === 'simulation_run' && r.status === 'running' && r.runId) {
+        out.push({
+          sessionKey: r.sessionKey,
+          planId: r.planId,
+          adsSessionId: r.adsSessionId,
+          workspace: r.workspace,
+          runId: r.runId,
+        })
+      }
+    }
+    return out
+  }
+
+  invalidateAllPending() {
+    const nowIso = new Date(this.#nowFn()).toISOString()
+    for (const r of this.#plans.values()) {
+      if (r.status === 'pending') {
+        r.status = 'invalidated'
+        r.finalizedAt = nowIso
+      }
+    }
+  }
+
   findSimulationPlanByRunId(sessionKey, runId) {
     const targetRunId = String(runId ?? '').trim()
     for (const r of this.#plans.values()) {

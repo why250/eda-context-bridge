@@ -3458,7 +3458,40 @@ const PY_SIMULATION_HELPERS = `
                     pass
                 entry["log_fh"] = None
 
+    def _store_terminal_payload(entry, payload):
+        import shutil
+        w = entry.get("watchdog")
+        if w is not None:
+            try:
+                w.cancel()
+            except Exception:
+                pass
+            entry["watchdog"] = None
+        rw = entry.get("run_work")
+        if rw:
+            try:
+                shutil.rmtree(str(rw), ignore_errors=True)
+            except Exception:
+                pass
+        entry["terminal_payload"] = payload
+        reg = _sim_registry()
+        if len(reg) > 20:
+            for k in list(reg.keys()):
+                if len(reg) <= 20:
+                    break
+                ent = reg.get(k)
+                if ent is not None and ent is not entry and ent.get("terminal_payload") is not None:
+                    reg.pop(k, None)
+        return payload
+
     def _verify_and_finalize_entry(entry, force_recheck=False):
+        import contextlib
+        lock = entry.get("lock")
+        ctx_mgr = lock if lock is not None else contextlib.nullcontext()
+        with ctx_mgr:
+            return _verify_and_finalize_entry_locked(entry, force_recheck=force_recheck)
+
+    def _verify_and_finalize_entry_locked(entry, force_recheck=False):
         from keysight.ads import dataset
         if entry.get("terminal_payload") is not None and not force_recheck:
             return entry["terminal_payload"]
@@ -3486,8 +3519,7 @@ const PY_SIMULATION_HELPERS = `
                     "varblock_names": [],
                     "log_tail": _read_log_tail(entry.get("log_path"), entry.get("scrub_prefixes", ())),
                 }
-                entry["terminal_payload"] = payload
-                return payload
+                return _store_terminal_payload(entry, payload)
             return {
                 "ok": True,
                 "status": "running",
@@ -3529,8 +3561,7 @@ const PY_SIMULATION_HELPERS = `
                 "varblock_names": [],
                 "log_tail": log_tail,
             }
-            entry["terminal_payload"] = payload
-            return payload
+            return _store_terminal_payload(entry, payload)
 
         if entry.get("timed_out"):
             payload = {
@@ -3547,8 +3578,7 @@ const PY_SIMULATION_HELPERS = `
                 "varblock_names": [],
                 "log_tail": log_tail,
             }
-            entry["terminal_payload"] = payload
-            return payload
+            return _store_terminal_payload(entry, payload)
 
         if int(rc) != 0:
             payload = {
@@ -3565,8 +3595,7 @@ const PY_SIMULATION_HELPERS = `
                 "varblock_names": [],
                 "log_tail": log_tail,
             }
-            entry["terminal_payload"] = payload
-            return payload
+            return _store_terminal_payload(entry, payload)
 
         target_ds = Path(entry["target_ds_path"])
         if not target_ds.exists() or int(target_ds.stat().st_size) <= 0:
@@ -3584,8 +3613,7 @@ const PY_SIMULATION_HELPERS = `
                 "varblock_names": [],
                 "log_tail": log_tail,
             }
-            entry["terminal_payload"] = payload
-            return payload
+            return _store_terminal_payload(entry, payload)
 
         try:
             ds_obj = dataset.open(target_ds)
@@ -3606,8 +3634,7 @@ const PY_SIMULATION_HELPERS = `
                 "varblock_names": [],
                 "log_tail": log_tail,
             }
-            entry["terminal_payload"] = payload
-            return payload
+            return _store_terminal_payload(entry, payload)
 
         if len(blocks) == 0:
             payload = {
@@ -3624,8 +3651,7 @@ const PY_SIMULATION_HELPERS = `
                 "varblock_names": [],
                 "log_tail": log_tail,
             }
-            entry["terminal_payload"] = payload
-            return payload
+            return _store_terminal_payload(entry, payload)
 
         ds_ident = _capture_dataset_file_identity(target_ds)
         completed_at = _utc_now_iso()
@@ -3664,8 +3690,7 @@ const PY_SIMULATION_HELPERS = `
                 "created_by": "m7c_simulation_runner",
             },
         }
-        entry["terminal_payload"] = payload
-        return payload
+        return _store_terminal_payload(entry, payload)
 
     def _resolve_simulator_bin_and_env(data_dir=None):
         from keysight.edatoolbox import ads as _edatb_ads
@@ -3715,7 +3740,7 @@ export function buildInspectSimulationRunPlanQuery({
       ? String(datasetName).trim()
       : null,
     allow_overwrite: Boolean(allowOverwrite),
-    timeout_seconds: Math.max(5, Math.min(600, Number(timeoutSeconds) || 60)),
+    timeout_seconds: Math.max(1, Math.min(600, Number(timeoutSeconds) || 60)),
     initial_wait_ms: Math.max(200, Math.min(10000, Number(initialWaitMs) || 5000)),
   })
 
@@ -3926,7 +3951,7 @@ export function buildRunApprovedSimulationQuery({
     sim_config: {
       dataset_name: String(simConfig.dataset_name),
       allow_overwrite: Boolean(simConfig.allow_overwrite),
-      timeout_seconds: Math.max(5, Math.min(600, Number(simConfig.timeout_seconds) || 60)),
+      timeout_seconds: Math.max(1, Math.min(600, Number(simConfig.timeout_seconds) || 60)),
       initial_wait_ms: Math.max(200, Math.min(10000, Number(simConfig.initial_wait_ms) || 5000)),
       netlist_sha256: String(simConfig.netlist_sha256),
       input_hierarchy_sha256: String(simConfig.input_hierarchy_sha256 ?? ''),
@@ -4115,10 +4140,13 @@ ${PY_SIMULATION_HELPERS}
         _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "simulator_launch_failed", "detail": str(exc)})
         return
 
+    import threading
     entry = {
         "run_id": run_id,
         "proc": proc,
         "log_fh": log_fh,
+        "lock": threading.Lock(),
+        "watchdog": None,
         "started_at": started_at,
         "started_mono": started_mono,
         "timeout_seconds": int(cfg["sim_config"]["timeout_seconds"]),
@@ -4146,6 +4174,27 @@ ${PY_SIMULATION_HELPERS}
         "terminal_payload": None,
     }
     _sim_registry()[run_id] = entry
+
+    def _timeout_watchdog(ent=entry):
+        lock = ent.get("lock")
+        if lock is None:
+            return
+        with lock:
+            if ent.get("terminal_payload") is not None:
+                return
+            p = ent.get("proc")
+            if p is not None and p.poll() is None:
+                ent["timed_out"] = True
+                _terminate_run_process(ent)
+            _verify_and_finalize_entry_locked(ent)
+
+    try:
+        wt = threading.Timer(float(entry["timeout_seconds"]), _timeout_watchdog)
+        wt.daemon = True
+        entry["watchdog"] = wt
+        wt.start()
+    except Exception:
+        pass
 
     wait_sec = float(cfg["sim_config"]["initial_wait_ms"]) / 1000.0
     deadline = started_mono + wait_sec
@@ -4224,18 +4273,27 @@ ${PY_SIMULATION_HELPERS}
         return
 
     if bool(cfg["cancel"]):
-        proc = entry.get("proc")
-        if proc is not None and proc.poll() is None:
-            entry["cancelled"] = True
-            _terminate_run_process(entry)
-            payload = _verify_and_finalize_entry(entry, force_recheck=True)
-            payload["cancel_applied"] = True
+        import contextlib
+        lock = entry.get("lock")
+        ctx_mgr = lock if lock is not None else contextlib.nullcontext()
+        with ctx_mgr:
+            if entry.get("terminal_payload") is not None:
+                payload = dict(entry["terminal_payload"])
+                payload["cancel_applied"] = False
+                _emit(payload)
+                return
+            proc = entry.get("proc")
+            if proc is not None and proc.poll() is None:
+                entry["cancelled"] = True
+                _terminate_run_process(entry)
+                payload = _verify_and_finalize_entry_locked(entry, force_recheck=True)
+                payload["cancel_applied"] = True
+                _emit(payload)
+                return
+            payload = _verify_and_finalize_entry_locked(entry)
+            payload["cancel_applied"] = False
             _emit(payload)
             return
-        payload = _verify_and_finalize_entry(entry)
-        payload["cancel_applied"] = False
-        _emit(payload)
-        return
 
     payload = _verify_and_finalize_entry(entry)
     _emit(payload)

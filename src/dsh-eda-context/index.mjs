@@ -41,7 +41,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit native user approval, revalidates live state/fingerprint, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and then call ads_run_approved_simulation with that plan_id so DSH holds execution for separate explicit native user approval; poll long runs or reconcile unknown launch outcomes with ads_get_simulation_status instead of retrying blindly. If an approved execution or simulation returns outcome "unknown" or "partial", do not retry blindly — first inspect via ads_read_active_schematic / ads_read_schematic (for edits) or ads_get_simulation_status (for simulations) to reconcile actual live state.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples; when comparing before/after results, use identical metric_variable, condition_json, representation, reference_mode, cutoff_drop_db, and interp parameters and state each dataset\'s provenance_association. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and immediately call ads_apply_approved_edits with that plan_id (do NOT ask separately via ask_user_question first, because DSH presents the native interactive approval prompt on ads_apply_approved_edits); never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and immediately call ads_run_approved_simulation with that plan_id so DSH holds execution for separate native approval; if proposing edits or simulations returns active_document_is_dds, inform the engineer to focus the schematic window in ADS for the next turn. Poll long runs or reconcile unknown launch/edit outcomes with ads_get_simulation_status / ads_read_active_schematic instead of retrying blindly.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -365,6 +365,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       snapshot: s.enabled ? s.turnSnapshot : null,
       contextText: s.enabled ? s.contextText : '',
       pendingPlan: s.enabled ? planStore.getPendingForSession(sessionKey) : null,
+      activeSimulation: s.enabled ? planStore.getActiveSimulationForSession(sessionKey) : null,
       unresolvedOutcome: s.enabled ? planStore.getUnresolvedOutcome(sessionKey) : null,
     }
   }
@@ -403,6 +404,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           turn: state.turn,
           action_mode: effectiveMode,
           action_enforceability_reason: state.actionEnforceabilityReason,
+          active_simulation: planStore.getActiveSimulationForSession(key),
           unresolved_outcome: planStore.getUnresolvedOutcome(key),
           snapshot: state.turnSnapshot,
         }
@@ -771,6 +773,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
             ok: false,
             mutated: false,
             reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
+            ...(snap?.active_dds
+              ? { hint: 'Active ADS window is a .dds Data Display. Read-only DDS/dataset tools work directly, or ask the engineer to focus the schematic window in ADS before proposing edits.' }
+              : {}),
           }
         }
 
@@ -905,6 +910,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
             ok: false,
             mutated: false,
             reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
+            ...(snap?.active_dds
+              ? { hint: 'Active ADS window is a .dds Data Display. Read-only DDS/dataset tools work directly, or ask the engineer to focus the schematic window in ADS before proposing edits.' }
+              : {}),
           }
         }
 
@@ -1400,6 +1408,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
             ok: false,
             launched: false,
             reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
+            ...(snap?.active_dds
+              ? { hint: 'Active ADS window is a .dds Data Display. Ask the engineer to focus the schematic testbench window in ADS before proposing a simulation run.' }
+              : {}),
           }
         }
 
@@ -1650,6 +1661,30 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   }
 
   async function dispose() {
+    planStore.invalidateAllPending()
+    const activeSims = planStore.listActiveSimulations()
+    if (activeSims.length > 0) {
+      await Promise.allSettled(
+        activeSims.map(async (sim) => {
+          const state = sessionStates.get(sim.sessionKey)
+          const provider = state?.provider
+          if (!provider?.getSimulationRunStatus) return
+          const cancelRes = await Promise.race([
+            provider.getSimulationRunStatus({
+              expectedSessionId: sim.adsSessionId,
+              expectedWorkspace: sim.workspace,
+              runId: sim.runId,
+              cancel: true,
+              timeoutMs: 2500,
+            }),
+            new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
+          ])
+          if (cancelRes && (cancelRes.status === 'cancelled' || cancelRes.status === 'completed' || cancelRes.status === 'failed')) {
+            planStore.finalizeSimulationByRunId(sim.sessionKey, sim.runId, cancelRes.status, cancelRes)
+          }
+        })
+      )
+    }
     await stdioPool.closeAll()
   }
 

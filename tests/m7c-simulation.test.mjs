@@ -991,7 +991,7 @@ test('M7C DSH governance & lifecycle: distinct approval prompt, reject/replay/cr
           }
         }
         if (code.includes('_edactx_m7c_status')) {
-          if (code.includes('"cancel":true')) cancelCalls += 1
+          if (code.includes('cancel\\":true')) cancelCalls += 1
           return {
             success: true,
             stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({
@@ -1220,8 +1220,164 @@ test('M7C DSH governance & lifecycle: distinct approval prompt, reject/replay/cr
     const cross2 = await dispatchTool('ads_run_approved_simulation', { plan_id: editProp.result.plan.planId })
     assert.equal(cross2.isError, true)
     assert.match(cross2.error.message, /edit\/save plan/)
+
+    // 6. Active simulation exposed in indicator & ads_context_status, and cancelled cleanly on dispose()!
+    simPhase = 'running'
+    const prop6 = await dispatchTool('ads_propose_simulation_run', {})
+    const run6 = await dispatchTool('ads_run_approved_simulation', { plan_id: prop6.result.plan.planId })
+    assert.equal(run6.result.status, 'running')
+    const stWhileRunning = await dispatchTool('ads_context_status', {})
+    assert.ok(stWhileRunning.result.active_simulation)
+    assert.equal(ctrl.getIndicatorState('sess-sim').activeSimulation.runId, run6.result.run_id)
+    const cancelsBeforeDispose = cancelCalls
+    await ctrl.dispose()
+    assert.equal(cancelCalls, cancelsBeforeDispose + 1)
+    ctrl = null
   } finally {
     if (ctrl) await ctrl.dispose()
     rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('M7D Python simulation watchdog terminates unpolled runaway simulations at timeout and cleans scratch dirs', () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'edactx-m7d-wd-'))
+  const simDir = mkdtempSync(join(tmpdir(), 'edactx-m7d-sim-'))
+  try {
+    mkdirSync(join(wsDir, 'data'), { recursive: true })
+    const wsName = wsDir.split(/[/\\]/).pop()
+    const runnerScript = makeFakeSimRunnerScript(simDir)
+    const inspectSeed = buildInspectSimulationRunPlanQuery({ expectedWorkspace: wsName, library: 'Test_lib', cell: 'RC_TB' })
+    const runTemplate = buildRunApprovedSimulationQuery({
+      expectedWorkspace: wsName,
+      library: 'Test_lib',
+      cell: 'RC_TB',
+      preconditions: { fingerprint_sha256: '__FP__', workspace_path_sha256: '__WSHA__', process_pid: 9205 },
+      simConfig: {
+        dataset_name: '__DS__',
+        allow_overwrite: false,
+        timeout_seconds: 1,
+        initial_wait_ms: 200,
+        netlist_sha256: '__NL__',
+        input_hierarchy_sha256: '__HR__',
+        input_hierarchy_complete: true,
+        hierarchy_cells: [],
+        analysis_controllers: [],
+      },
+      runId: 'sim_wd_1',
+    })
+    const statusQuery = buildGetSimulationStatusQuery({ expectedWorkspace: wsName, runId: 'sim_wd_1' })
+
+    const pyCode = `
+import io, json, os, socket, subprocess, sys, time, types, contextlib
+from pathlib import Path
+from types import SimpleNamespace
+
+os.getpid = lambda: 9205
+socket.gethostname = lambda: "eda-m7d-wd"
+ws_root = Path(${JSON.stringify(wsDir)})
+runner_script = Path(${JSON.stringify(runnerScript)})
+
+_orig_popen = subprocess.Popen
+def _wrap_popen(cmd, *args, **kwargs):
+    if len(cmd) >= 1 and str(cmd[0]) == str(runner_script):
+        cmd = [sys.executable, str(runner_script), *cmd[1:]]
+    if os.name == "nt":
+        kwargs.pop("start_new_session", None)
+    return _orig_popen(cmd, *args, **kwargs)
+subprocess.Popen = _wrap_popen
+
+fake_tb = types.ModuleType("keysight.edatoolbox.ads")
+fake_tb.CircuitSimulator = lambda: SimpleNamespace(hpeesof_dir="/unused", hpeesofsim_path=runner_script, _env=dict(os.environ))
+fake_ds = types.ModuleType("keysight.ads.dataset")
+fake_de = types.ModuleType("keysight.ads.de")
+
+class _P:
+    def __init__(self, n, v): self.name, self.value = n, v
+class _I:
+    def __init__(self, n, l, c, params=None):
+        self.name, self.library_name, self.cell_name, self.view_name = n, l, c, "symbol"
+        self.is_var_instance, self.is_deactivated, self.origin, self.angle, self.mirror = False, False, (0,0), 0, False
+        self.parameters = [_P(k, v) for k, v in (params or {}).items()]
+        self.inst_terms = []
+class _D:
+    lib_name, cell_name, view_name, is_schematic, modified = "Test_lib", "RC_TB", "schematic", True, True
+    instances = [_I("AC1", "ads_simulation", "AC", {"Start": "100 Hz"})]
+    nets = [SimpleNamespace(name="vout")]
+    terms = []
+    def generate_netlist(self): return ";FAKE_SIM_MODE=ok\\n;FAKE_SIM_SLEEP=10.0"
+
+dsn = _D()
+win = SimpleNamespace(is_valid=lambda: True)
+class _App:
+    class WindowType: SCHEMATIC_WINDOW, LAYOUT_WINDOW = 1, 2
+    current_window = staticmethod(lambda: win)
+    is_design_window = staticmethod(lambda w: True)
+    get_design_in_uu_from_window = staticmethod(lambda w: dsn)
+    find_windows_by_type = staticmethod(lambda wt: [win])
+class _De:
+    db = SimpleNamespace(DesignMode=SimpleNamespace(READ_ONLY="r"))
+    is_pde_app = staticmethod(lambda: True)
+    workspace_is_open = staticmethod(lambda: True)
+    active_workspace = staticmethod(lambda: SimpleNamespace(path=ws_root))
+    get_open_writable_library_names = staticmethod(lambda: ["Test_lib"])
+    is_open_library_in_workspace = staticmethod(lambda x: x == "Test_lib")
+    cellview_exists = staticmethod(lambda l, c, v: True)
+    db_uu = SimpleNamespace(open_design=lambda k, m: dsn)
+class _Ael:
+    class _Call: db_design_is_modified = staticmethod(lambda d: True)
+    call = _Call()
+fake_de.app = _App
+sys.modules["keysight"] = types.ModuleType("keysight")
+sys.modules["keysight.ads"] = types.ModuleType("keysight.ads")
+sys.modules["keysight.ads.de"] = fake_de
+sys.modules["keysight.ads.dataset"] = fake_ds
+sys.modules["keysight.edatoolbox"] = types.ModuleType("keysight.edatoolbox")
+sys.modules["keysight.edatoolbox.ads"] = fake_tb
+
+def rq(c):
+    b = io.StringIO()
+    with contextlib.redirect_stdout(b): exec(c, {"de": _De, "ael": _Ael, "app": _App})
+    for ln in b.getvalue().splitlines():
+        if ln.startswith(${JSON.stringify(EDACTX_JSON_PREFIX)}): return json.loads(ln[len(${JSON.stringify(EDACTX_JSON_PREFIX)}):])
+    raise RuntimeError(b.getvalue())
+
+insp = rq(${JSON.stringify(inspectSeed)})
+qrun = (${JSON.stringify(runTemplate)}
+  .replace("__FP__", insp["preconditions"]["fingerprint_sha256"])
+  .replace("__WSHA__", insp["preconditions"]["workspace_path_sha256"])
+  .replace("__NL__", insp["sim_config"]["netlist_sha256"])
+  .replace("__HR__", insp["sim_config"]["input_hierarchy_sha256"])
+  .replace("__DS__", insp["sim_config"]["dataset_name"]))
+r_init = rq(qrun)
+run_work_path = sys._edactx_sim_runs["sim_wd_1"]["run_work"]
+work_exists_while_running = Path(run_work_path).exists()
+
+# Wait past timeout_seconds (1s -> 1.5s) WITHOUT polling; watchdog should terminate & clean scratch dir!
+time.sleep(1.5)
+wd_done = sys._edactx_sim_runs["sim_wd_1"].get("terminal_payload")
+work_exists_after_watchdog = Path(run_work_path).exists()
+r_poll = rq(${JSON.stringify(statusQuery)})
+print("WD_OUT::" + json.dumps({
+    "init_status": r_init["status"],
+    "work_while_running": work_exists_while_running,
+    "wd_done": wd_done,
+    "work_after_wd": work_exists_after_watchdog,
+    "poll_status": r_poll,
+}))
+`
+    const proc = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-'], { input: pyCode, encoding: 'utf8' })
+    assert.equal(proc.status, 0, `${proc.stdout}\n${proc.stderr}`)
+    const ln = proc.stdout.split(/\r?\n/).find((x) => x.startsWith('WD_OUT::'))
+    const out = JSON.parse(ln.slice(8))
+    assert.equal(out.init_status, 'running')
+    assert.equal(out.work_while_running, true)
+    assert.equal(out.wd_done.status, 'failed')
+    assert.equal(out.wd_done.reason_code, 'simulation_timeout_exceeded')
+    assert.equal(out.work_after_wd, false)
+    assert.equal(out.poll_status.status, 'failed')
+    assert.equal(out.poll_status.reason_code, 'simulation_timeout_exceeded')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+    rmSync(simDir, { recursive: true, force: true })
   }
 })
