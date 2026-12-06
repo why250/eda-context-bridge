@@ -328,7 +328,9 @@ window.__ModuleLoader__.load({
             h(
               'div',
               null,
-              `Plan ${state.unresolvedOutcome.planId.slice(0, 13)}… (${state.unresolvedOutcome.reasonCode}) requires read-only schematic inspection before further edits.`
+              state.unresolvedOutcome.planKind === 'simulation_run'
+                ? `Simulation ${state.unresolvedOutcome.planId.slice(0, 13)}… (${state.unresolvedOutcome.reasonCode}) requires ads_get_simulation_status reconciliation before another run or edit.`
+                : `Plan ${state.unresolvedOutcome.planId.slice(0, 13)}… (${state.unresolvedOutcome.reasonCode}) requires read-only schematic inspection before further edits.`
             )
           ),
         state?.pendingPlan &&
@@ -346,17 +348,32 @@ window.__ModuleLoader__.load({
                 fontSize: '12px',
               },
             },
-            h('strong', null, `Pending Edit Plan (${state.pendingPlan.planId.slice(0, 13)}…)`),
+            h(
+              'strong',
+              null,
+              state.pendingPlan.planKind === 'simulation_run'
+                ? `Pending Simulation Run (${state.pendingPlan.planId.slice(0, 13)}…)`
+                : `Pending Edit Plan (${state.pendingPlan.planId.slice(0, 13)}…)`
+            ),
             h(
               'div',
               null,
-              `Target: ${state.pendingPlan.design.library}:${state.pendingPlan.design.cell}:${state.pendingPlan.design.view} | Save: ${state.pendingPlan.includeSave ? 'YES' : 'NO'}`
+              state.pendingPlan.planKind === 'simulation_run'
+                ? `Testbench: ${state.pendingPlan.design.library}:${state.pendingPlan.design.cell}:${state.pendingPlan.design.view} | Output: ${state.pendingPlan.simConfig?.dataset_name}.ds | Save Required: NO`
+                : `Target: ${state.pendingPlan.design.library}:${state.pendingPlan.design.cell}:${state.pendingPlan.design.view} | Save: ${state.pendingPlan.includeSave ? 'YES' : 'NO'}`
             ),
             state.pendingPlan.preconditions?.fingerprint_sha256 &&
               h(
                 'div',
                 { style: { fontFamily: 'monospace', opacity: 0.8 } },
                 `State FP: ${String(state.pendingPlan.preconditions.fingerprint_sha256).slice(0, 16)}… | Expires: ${state.pendingPlan.expiresAt}`
+              ),
+            state.pendingPlan.planKind === 'simulation_run' &&
+              state.pendingPlan.simConfig &&
+              h(
+                'div',
+                { style: { fontFamily: 'monospace', opacity: 0.9 } },
+                `Analyses: ${(state.pendingPlan.simConfig.analysis_controllers || []).map((c) => `${c.name}(${c.cell})`).join(', ') || 'none'} | Timeout: ${state.pendingPlan.simConfig.timeout_seconds}s | Overwrite: ${state.pendingPlan.simConfig.allow_overwrite ? 'YES' : 'NO'}`
               ),
             ...(state.pendingPlan.operations || []).map((op, i) =>
               h(

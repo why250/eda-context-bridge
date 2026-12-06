@@ -23,9 +23,12 @@ import {
   buildBoundedDdsReadQuery,
   buildBoundedLayoutReadQuery,
   buildBoundedSchematicReadQuery,
+  buildGetSimulationStatusQuery,
   buildInspectSchematicEditPlanQuery,
+  buildInspectSimulationRunPlanQuery,
   buildL0FocusPythonQuery,
   buildListDdsQuery,
+  buildRunApprovedSimulationQuery,
   extractPrefixedJson,
 } from './queries.mjs'
 
@@ -495,6 +498,7 @@ export class AdsContextProvider {
     maxObjects = 40,
     maxPoints = 20,
     expectedWorkspace = null,
+    expectedReceipt = null,
     signal,
     timeoutMs,
   }) {
@@ -519,6 +523,7 @@ export class AdsContextProvider {
           maxPages,
           maxObjects,
           maxPoints,
+          expectedReceipt,
         })
 
         const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
@@ -538,7 +543,8 @@ export class AdsContextProvider {
 
   /**
    * Perform a bounded, read-only L1 `.ds` simulation dataset read inside the
-   * bound workspace (`data/<name>.ds`).
+   * bound workspace (`data/<name>.ds`), optionally verifying run provenance and
+   * computing deterministic 1-D AC/SP frequency-sweep metrics.
    */
   async readDatasetContents({
     datasetName,
@@ -547,6 +553,18 @@ export class AdsContextProvider {
     maxPoints = 25,
     maxBlocks = 4,
     expectedWorkspace = null,
+    expectedReceipt = null,
+    metricVariable = null,
+    condition = null,
+    targetFreqsHz = null,
+    representation = 'auto',
+    alreadyDb = false,
+    referenceMode = 'low_freq',
+    referenceFreqHz = null,
+    cutoffDropDb = 3.0,
+    interp = 'linear',
+    maxFileBytes = 64 * 1024 * 1024,
+    maxRows = 250000,
     signal,
     timeoutMs,
   }) {
@@ -569,6 +587,18 @@ export class AdsContextProvider {
           variables,
           maxPoints,
           maxBlocks,
+          expectedReceipt,
+          metricVariable,
+          condition,
+          targetFreqsHz,
+          representation,
+          alreadyDb,
+          referenceMode,
+          referenceFreqHz,
+          cutoffDropDb,
+          interp,
+          maxFileBytes,
+          maxRows,
         })
 
         const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
@@ -809,6 +839,301 @@ export class AdsContextProvider {
           : err instanceof CallerAbortedError
             ? 'apply_aborted_unknown_state'
             : 'apply_transport_unknown_state',
+        error: String(err?.message ?? err),
+      }
+    }
+  }
+
+  #checkExpectedSession(attached, expectedSessionId, expectedSessionIdentity) {
+    if (expectedSessionId && String(attached.sessionId) !== String(expectedSessionId)) {
+      return { ok: false, reason_code: 'session_id_changed_since_plan' }
+    }
+    if (expectedSessionIdentity) {
+      const obsHost = attached.sessionInfo?.host ? String(attached.sessionInfo.host) : null
+      const obsPort = attached.sessionInfo?.rpyc_port !== undefined && attached.sessionInfo?.rpyc_port !== null
+        ? Number(attached.sessionInfo.rpyc_port)
+        : null
+      if (expectedSessionIdentity.host && obsHost && obsHost !== expectedSessionIdentity.host) {
+        return { ok: false, reason_code: 'session_host_changed_since_plan' }
+      }
+      if (
+        expectedSessionIdentity.rpyc_port !== null &&
+        expectedSessionIdentity.rpyc_port !== undefined &&
+        obsPort !== null &&
+        obsPort !== Number(expectedSessionIdentity.rpyc_port)
+      ) {
+        return { ok: false, reason_code: 'session_rpyc_port_changed_since_plan' }
+      }
+    }
+    return { ok: true }
+  }
+
+  /**
+   * Read-only inspection for minting a bounded M7C simulation run plan against
+   * the active schematic window. Performs ZERO edits, saves, or launches.
+   */
+  async inspectSimulationRunPlan({
+    expectedSessionId,
+    expectedWorkspace,
+    library,
+    cell,
+    view = 'schematic',
+    datasetName = null,
+    allowOverwrite = false,
+    timeoutSeconds = 60,
+    initialWaitMs = 5000,
+    signal,
+    timeoutMs,
+  }) {
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return { ok: false, status: attached.status, reason_code: attached.reasonCode }
+          }
+          if (expectedSessionId && String(attached.sessionId) !== String(expectedSessionId)) {
+            return {
+              ok: false,
+              reason_code: 'session_id_changed_since_focus',
+              observed_session_id: attached.sessionId,
+            }
+          }
+          const code = buildInspectSimulationRunPlanQuery({
+            expectedWorkspace,
+            library,
+            cell,
+            view,
+            datasetName,
+            allowOverwrite,
+            timeoutSeconds,
+            initialWaitMs,
+          })
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              reason_code: 'sim_inspect_execution_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          const parsed = extractPrefixedJson(execData.stdout)
+          if (!parsed?.ok) {
+            return {
+              ...parsed,
+              session_id: attached.sessionId,
+            }
+          }
+          const pre = parsed.preconditions ?? {}
+          if (!pre.fingerprint_sha256 || !pre.workspace_path_sha256 || !parsed.sim_config?.netlist_sha256) {
+            return {
+              ok: false,
+              reason_code: 'state_fingerprint_incomplete',
+              session_id: attached.sessionId,
+            }
+          }
+          return {
+            ...parsed,
+            session_id: attached.sessionId,
+            session_identity: {
+              session_id: attached.sessionId,
+              host: attached.sessionInfo?.host ? String(attached.sessionInfo.host) : null,
+              rpyc_port: attached.sessionInfo?.rpyc_port !== undefined && attached.sessionInfo?.rpyc_port !== null
+                ? Number(attached.sessionInfo.rpyc_port)
+                : null,
+              workspace_path_sha256: pre.workspace_path_sha256,
+              process_pid: pre.process_pid ?? null,
+              process_host: pre.process_host ?? null,
+            },
+          }
+        },
+        { timeoutMs: timeoutMs ?? Math.max(this.#timeoutMs, 15000), signal }
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        reason_code: err instanceof TimeoutError
+          ? 'sim_inspect_timeout'
+          : err instanceof CallerAbortedError
+            ? 'sim_inspect_aborted'
+            : 'sim_inspect_transport_error',
+        error: String(err?.message ?? err),
+      }
+    }
+  }
+
+  /**
+   * Revalidate preconditions and launch one bounded M7C `hpeesofsim` run against
+   * the live netlist. Fails closed with `outcome: 'unknown'` on post-dispatch loss.
+   */
+  async runApprovedSimulationPlan({
+    expectedSessionId,
+    expectedSessionIdentity = null,
+    expectedWorkspace,
+    library,
+    cell,
+    view = 'schematic',
+    preconditions,
+    simConfig,
+    runId,
+    signal,
+    timeoutMs,
+  }) {
+    let launchDispatched = false
+    const waitMs = Math.max(200, Math.min(10000, Number(simConfig?.initial_wait_ms ?? 5000)))
+    const effectiveTimeoutMs = timeoutMs ?? Math.max(this.#timeoutMs, waitMs + 15000)
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return {
+              ok: false,
+              outcome: 'failed_no_change',
+              status: 'failed_no_launch',
+              launched: false,
+              reason_code: attached.reasonCode,
+            }
+          }
+          const sessCheck = this.#checkExpectedSession(attached, expectedSessionId, expectedSessionIdentity)
+          if (!sessCheck.ok) {
+            return {
+              ok: false,
+              outcome: 'invalidated',
+              status: 'invalidated',
+              launched: false,
+              reason_code: sessCheck.reason_code,
+            }
+          }
+          const code = buildRunApprovedSimulationQuery({
+            expectedWorkspace,
+            library,
+            cell,
+            view,
+            preconditions,
+            simConfig,
+            runId,
+          })
+          launchDispatched = true
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              outcome: 'unknown',
+              status: 'unknown',
+              launched: null,
+              reason_code: 'sim_run_execution_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          try {
+            const parsed = extractPrefixedJson(execData.stdout)
+            if (parsed.status === 'invalidated' || parsed.status === 'failed_no_launch') {
+              return { ...parsed, outcome: parsed.status === 'invalidated' ? 'invalidated' : 'failed_no_change' }
+            }
+            if (parsed.status === 'completed' || parsed.status === 'running' || parsed.status === 'failed' || parsed.status === 'cancelled') {
+              return { ...parsed, outcome: parsed.status }
+            }
+            return { ...parsed, outcome: 'unknown' }
+          } catch (parseErr) {
+            return {
+              ok: false,
+              outcome: 'unknown',
+              status: 'unknown',
+              launched: null,
+              reason_code: 'sim_run_malformed_response',
+              error: String(parseErr?.message ?? parseErr),
+            }
+          }
+        },
+        { timeoutMs: effectiveTimeoutMs, signal }
+      )
+    } catch (err) {
+      if (!launchDispatched) {
+        return {
+          ok: false,
+          outcome: 'failed_no_change',
+          status: 'failed_no_launch',
+          launched: false,
+          reason_code: err instanceof TimeoutError
+            ? 'sim_preflight_timeout'
+            : err instanceof CallerAbortedError
+              ? 'sim_preflight_aborted'
+              : 'sim_preflight_transport_error',
+          error: String(err?.message ?? err),
+        }
+      }
+      return {
+        ok: false,
+        outcome: 'unknown',
+        status: 'unknown',
+        launched: null,
+        reason_code: err instanceof TimeoutError
+          ? 'sim_timeout_unknown_state'
+          : err instanceof CallerAbortedError
+            ? 'sim_aborted_unknown_state'
+            : 'sim_transport_unknown_state',
+        error: String(err?.message ?? err),
+      }
+    }
+  }
+
+  /**
+   * Read-only status query (and optional approved cancellation) for an M7C simulation run.
+   */
+  async getSimulationRunStatus({
+    expectedSessionId,
+    expectedWorkspace,
+    runId = null,
+    cancel = false,
+    signal,
+    timeoutMs,
+  }) {
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return { ok: false, status: 'unknown', reason_code: attached.reasonCode }
+          }
+          if (expectedSessionId && String(attached.sessionId) !== String(expectedSessionId)) {
+            return {
+              ok: false,
+              status: 'unknown',
+              reason_code: 'session_id_changed_since_focus',
+              observed_session_id: attached.sessionId,
+            }
+          }
+          const code = buildGetSimulationStatusQuery({
+            expectedWorkspace,
+            runId,
+            cancel,
+          })
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              status: 'unknown',
+              reason_code: 'sim_status_execution_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          return extractPrefixedJson(execData.stdout)
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'unknown',
+        reason_code: err instanceof TimeoutError
+          ? 'sim_status_timeout'
+          : err instanceof CallerAbortedError
+            ? 'sim_status_aborted'
+            : 'sim_status_transport_error',
         error: String(err?.message ?? err),
       }
     }
