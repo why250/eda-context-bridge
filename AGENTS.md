@@ -1,6 +1,6 @@
 # Agent instructions
 
-Read README.md, docs/product-vision.md, docs/architecture.md and docs/roadmap.md before implementing. M0–M7D have recorded acceptance reports in `docs/reports/` ([M7 contract](docs/tasks/M7-interactive-design-simulation-loop.md)). Next extensions belong to post-M7 Later Work in `docs/roadmap.md`.
+Read README.md, docs/product-vision.md, docs/architecture.md and docs/roadmap.md before implementing. M0–M7D have recorded acceptance reports in `docs/reports/` ([M7 contract](docs/tasks/M7-interactive-design-simulation-loop.md)). As of `v0.6.0`, the project is in Usage-Driven Development (solve concrete problems surfaced by real daily usage without pre-building speculative features); broader extensions belong to post-M7 Later Work in `docs/roadmap.md`.
 
 ## Non-negotiable boundaries
 

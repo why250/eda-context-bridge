@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: **M0–M7D verified within their recorded test scopes (2026-12-06).** [Product vision](product-vision.md) defines target UX; future multi-analysis/Virtuoso/optimization extensions belong to post-M7 Later Work.
+Status: **M0–M7D verified within their recorded test scopes (2026-12-06); v0.6.0 is the first stable trial baseline under Usage-Driven Development (UDD).** Fix concrete issues surfaced during real daily usage via focused branches/PRs rather than pre-building speculative feature roadmaps. [Product vision](product-vision.md) defines the target UX, and broader extensions belong to post-M7 [Later Work](tasks/M7-interactive-design-simulation-loop.md).
 
 | Milestone | Deliverable | Exit gate |
 |---|---|---|
