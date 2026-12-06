@@ -290,6 +290,7 @@ window.__ModuleLoader__.load({
           'div',
           null,
           row('Auto-capture', enabled ? 'Enabled (per user turn)' : 'Disabled for this session'),
+          row('Action Mode', state?.actionMode === 'approved-only' ? 'Approved-only (native prompt)' : 'Read-only'),
           row('MCP Server', state?.boundServer || '—'),
           row('Bound ADS PID', state?.boundSessionId || snap?.session_id || '—'),
           row('Status', !enabled ? 'disabled' : snap?.status || 'awaiting first turn / refresh'),
@@ -308,6 +309,28 @@ window.__ModuleLoader__.load({
           hasDoc ? row('Selection (optional)', selectionSummary) : null,
           snap?.captured_at ? row('Captured At', snap.captured_at) : null
         ),
+        state?.unresolvedOutcome &&
+          h(
+            'div',
+            {
+              style: {
+                padding: '8px',
+                borderRadius: '6px',
+                border: '1px solid rgba(211,47,47,0.55)',
+                background: 'rgba(211,47,47,0.08)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+                fontSize: '12px',
+              },
+            },
+            h('strong', null, `Unresolved Outcome (${state.unresolvedOutcome.outcome})`),
+            h(
+              'div',
+              null,
+              `Plan ${state.unresolvedOutcome.planId.slice(0, 13)}… (${state.unresolvedOutcome.reasonCode}) requires read-only schematic inspection before further edits.`
+            )
+          ),
         state?.pendingPlan &&
           h(
             'div',
@@ -329,6 +352,12 @@ window.__ModuleLoader__.load({
               null,
               `Target: ${state.pendingPlan.design.library}:${state.pendingPlan.design.cell}:${state.pendingPlan.design.view} | Save: ${state.pendingPlan.includeSave ? 'YES' : 'NO'}`
             ),
+            state.pendingPlan.preconditions?.fingerprint_sha256 &&
+              h(
+                'div',
+                { style: { fontFamily: 'monospace', opacity: 0.8 } },
+                `State FP: ${String(state.pendingPlan.preconditions.fingerprint_sha256).slice(0, 16)}… | Expires: ${state.pendingPlan.expiresAt}`
+              ),
             ...(state.pendingPlan.operations || []).map((op, i) =>
               h(
                 'div',
@@ -338,17 +367,12 @@ window.__ModuleLoader__.load({
             ),
             h(
               'div',
+              { style: { fontSize: '11px', opacity: 0.8 } },
+              'Execution requires approving the native DSH confirmation prompt.'
+            ),
+            h(
+              'div',
               { style: { display: 'flex', gap: '6px', marginTop: '4px' } },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  disabled: busy || state.pendingPlan.approvedViaPanel,
-                  onClick: () => { void decidePlan(state.pendingPlan.planId, 'approve') },
-                  style: { padding: '3px 8px', fontSize: '12px', cursor: 'pointer' },
-                },
-                state.pendingPlan.approvedViaPanel ? 'Pre-Approved (Single Use)' : 'Pre-Approve Plan'
-              ),
               h(
                 'button',
                 {

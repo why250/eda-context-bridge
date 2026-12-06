@@ -1,23 +1,33 @@
-// Session-isolated, single-use M5 edit/save plan store (`docs/approved-editing.md`).
+// Session-isolated, single-use M5/M7A edit/save plan store (`docs/approved-editing.md`).
 //
 // Security & lifecycle invariants:
 // - `plan_id` is cryptographically random (`plan_<uuid>`) and cannot be forged.
-// - Each plan binds exact `(sessionKey, adsSessionId, workspace, design,
-//   preconditions, operations, includeSave)` captured via read-only ADS query.
+// - Each plan binds exact `(sessionKey, bindingKey, adsSessionId, sessionIdentity,
+//   workspace, design, preconditions, operations, includeSave)` captured via
+//   read-only ADS query, keeping host paths and internal target maps private.
 // - Minting a new plan in a session supersedes any earlier pending plan in that
 //   session so obsolete previews cannot be executed later.
-// - Switching designs on a new turn or disabling a session invalidates pending
-//   plans for that session.
+// - Switching designs on a new turn, changing session binding, disabling a session,
+//   or exceeding plan TTL invalidates pending plans.
+// - Programmatic Web pre-approval is disabled; only native DSH approval prompts
+//   (`approval/request` -> `allowed-once`) authorize execution.
 // - `consumeForExecution` transitions `pending -> executing` atomically before
-//   any remote call so a `plan_id` is strictly single-use (never replayable).
+//   any remote call so a `plan_id` is strictly single-use and non-concurrent.
+// - `unknown` or `partial` outcomes lock further mutations on the session until
+//   reconciled via independent read-only ADS inspection.
 
 import crypto from 'node:crypto'
 
 export const MAX_PLAN_OPERATIONS = 16
+export const DEFAULT_PLAN_TTL_MS = 5 * 60 * 1000
+const MAX_RETAINED_PLANS = 200
 
 export function formatPlanSummaryLines(plan) {
   const d = `${plan.design.library}:${plan.design.cell}:${plan.design.view}`
-  const header = `ADS PID ${plan.adsSessionId} | ${plan.workspace} | ${d} | save=${plan.includeSave ? 'YES' : 'NO (unsaved in GUI)'}`
+  const fpShort = plan.preconditions?.fingerprint_sha256
+    ? ` | fp=${String(plan.preconditions.fingerprint_sha256).slice(0, 12)}`
+    : ''
+  const header = `ADS PID ${plan.adsSessionId} | ${plan.workspace} | ${d} | save=${plan.includeSave ? 'YES' : 'NO (unsaved in GUI)'}${fpShort}`
   if (!plan.operations || plan.operations.length === 0) {
     return [header, 'Operation: Save active schematic design to disk']
   }
@@ -41,16 +51,55 @@ export function formatPlanApprovalPrompt(plan) {
 
 export class EditPlanStore {
   #plans = new Map()
+  #unresolvedBySession = new Map()
+  #reconciledHistory = new Map()
+  #nowFn
+  #defaultTtlMs
+
+  constructor({ nowFn = () => Date.now(), defaultTtlMs = DEFAULT_PLAN_TTL_MS } = {}) {
+    this.#nowFn = nowFn
+    this.#defaultTtlMs = Math.max(1000, Number(defaultTtlMs) || DEFAULT_PLAN_TTL_MS)
+  }
+
+  #expireIfNeeded(record) {
+    if (record.status === 'pending' && this.#nowFn() > record.expiresAtMs) {
+      record.status = 'expired'
+      return true
+    }
+    return false
+  }
+
+  #hasExecutingFor(sessionKey, adsSessionId) {
+    for (const r of this.#plans.values()) {
+      if (r.status === 'executing' && (r.sessionKey === sessionKey || (adsSessionId && r.adsSessionId === String(adsSessionId)))) {
+        return r
+      }
+    }
+    return null
+  }
+
+  #pruneTerminalPlans() {
+    if (this.#plans.size <= MAX_RETAINED_PLANS) return
+    for (const [id, r] of this.#plans.entries()) {
+      if (this.#plans.size <= MAX_RETAINED_PLANS) break
+      if (r.status !== 'pending' && r.status !== 'executing') {
+        this.#plans.delete(id)
+      }
+    }
+  }
 
   mintPlan({
     sessionKey,
+    bindingKey = '',
     adsSessionId,
+    sessionIdentity = null,
     workspace,
     design,
     preconditions,
     operations = [],
     includeSave = false,
     summary = '',
+    ttlMs = this.#defaultTtlMs,
   }) {
     if (!sessionKey) throw new Error('sessionKey is required')
     if (!Array.isArray(operations)) throw new Error('operations must be an array')
@@ -60,6 +109,21 @@ export class EditPlanStore {
     if (operations.length === 0 && !includeSave) {
       throw new Error('Plan must contain at least one parameter edit or includeSave=true')
     }
+    if (!preconditions?.fingerprint_sha256 || !preconditions?.workspace_path_sha256) {
+      throw new Error('Plan requires verified state fingerprint and canonical workspace path digest')
+    }
+    const unresolved = this.#unresolvedBySession.get(sessionKey)
+    if (unresolved) {
+      const err = new Error('Session has an unresolved mutation outcome requiring independent read-only reconciliation before minting a new plan')
+      err.code = 'unresolved_outcome_reconciliation_required'
+      throw err
+    }
+    const executing = this.#hasExecutingFor(sessionKey, adsSessionId)
+    if (executing) {
+      const err = new Error('Another approved edit execution is currently in progress')
+      err.code = 'plan_execution_in_progress'
+      throw err
+    }
 
     // Supersede any earlier pending plan for the same DSH session
     for (const existing of this.#plans.values()) {
@@ -68,6 +132,8 @@ export class EditPlanStore {
       }
     }
 
+    const nowMs = this.#nowFn()
+    const effectiveTtlMs = Math.max(1000, Number(ttlMs) || this.#defaultTtlMs)
     const planId = `plan_${crypto.randomUUID()}`
     const frozenOps = Object.freeze(
       operations.map((op) =>
@@ -86,31 +152,59 @@ export class EditPlanStore {
     const record = {
       planId,
       sessionKey: String(sessionKey),
+      bindingKey: String(bindingKey ?? ''),
       adsSessionId: String(adsSessionId),
+      sessionIdentity: sessionIdentity ? Object.freeze({ ...sessionIdentity }) : null,
       workspace: String(workspace),
       design: Object.freeze({
         library: String(design.library),
         cell: String(design.cell),
         view: String(design.view),
       }),
+      // Full preconditions kept internal for dispatch revalidation
+      privatePreconditions: Object.freeze({
+        instance_count: Number(preconditions.instance_count),
+        net_count: Number(preconditions.net_count),
+        modified_before: Boolean(preconditions.modified_before),
+        fingerprint_sha256: String(preconditions.fingerprint_sha256),
+        fingerprint_coverage: preconditions.fingerprint_coverage
+          ? Object.freeze({ ...preconditions.fingerprint_coverage })
+          : null,
+        workspace_path_sha256: String(preconditions.workspace_path_sha256),
+        process_pid: preconditions.process_pid !== undefined && preconditions.process_pid !== null
+          ? Number(preconditions.process_pid)
+          : null,
+        process_host: preconditions.process_host ? String(preconditions.process_host) : null,
+        target_identities: preconditions.target_identities && typeof preconditions.target_identities === 'object'
+          ? Object.freeze({ ...preconditions.target_identities })
+          : Object.freeze({}),
+      }),
+      // Safe model/UI-visible preconditions (no raw host paths or netlists)
       preconditions: Object.freeze({
         instance_count: Number(preconditions.instance_count),
         net_count: Number(preconditions.net_count),
         modified_before: Boolean(preconditions.modified_before),
+        fingerprint_sha256: String(preconditions.fingerprint_sha256),
+        fingerprint_coverage: preconditions.fingerprint_coverage ?? null,
+        workspace_path_verified: true,
       }),
       operations: frozenOps,
       includeSave: Boolean(includeSave),
       summary: String(summary ?? '').slice(0, 240),
-      createdAt: new Date().toISOString(),
-      status: 'pending', // 'pending' | 'executing' | 'applied' | 'rejected' | 'superseded' | 'invalidated' | 'failed'
-      approvedViaPanel: false,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAtMs: nowMs + effectiveTtlMs,
+      expiresAt: new Date(nowMs + effectiveTtlMs).toISOString(),
+      status: 'pending', // 'pending' | 'executing' | 'applied' | 'rejected' | 'superseded' | 'invalidated' | 'expired' | 'failed_no_change' | 'partial' | 'unknown'
+      finalizedAt: null,
+      outcomeDetails: null,
     }
 
     this.#plans.set(planId, record)
+    this.#pruneTerminalPlans()
     return this.toPublicView(record)
   }
 
-  getPlanForGate(planId, sessionKey) {
+  getPlanForGate(planId, sessionKey, currentBindingKey = null) {
     const id = String(planId ?? '').trim()
     if (!id) {
       return { ok: false, code: 'missing_plan_id', reason: 'EDA Context Bridge gate: missing plan_id. Call ads_propose_schematic_edits or ads_propose_save_design first to create a bounded preview plan.' }
@@ -122,6 +216,16 @@ export class EditPlanStore {
     if (record.sessionKey !== sessionKey) {
       return { ok: false, code: 'plan_session_mismatch', reason: 'EDA Context Bridge gate: plan_id belongs to a different session and cannot be used here.' }
     }
+    this.#expireIfNeeded(record)
+    if (record.status === 'pending' && currentBindingKey !== null && record.bindingKey && record.bindingKey !== String(currentBindingKey)) {
+      record.status = 'invalidated'
+      record.finalizedAt = new Date(this.#nowFn()).toISOString()
+      return {
+        ok: false,
+        code: 'plan_binding_changed',
+        reason: `EDA Context Bridge gate: session binding changed after plan "${id}" was proposed; plan invalidated.`,
+      }
+    }
     if (record.status !== 'pending') {
       return {
         ok: false,
@@ -129,45 +233,202 @@ export class EditPlanStore {
         reason: `EDA Context Bridge gate: plan "${id}" is no longer pending (status="${record.status}"). Create a fresh plan via ads_propose_schematic_edits and request new approval.`,
       }
     }
+    const unresolved = this.#unresolvedBySession.get(sessionKey)
+    if (unresolved) {
+      return {
+        ok: false,
+        code: 'unresolved_outcome_reconciliation_required',
+        reason: `EDA Context Bridge gate: session has an unresolved ${unresolved.outcome} outcome (${unresolved.planId}); inspect the schematic via ads_read_active_schematic or ads_read_schematic to reconcile state before another mutation.`,
+      }
+    }
+    const executing = this.#hasExecutingFor(sessionKey, record.adsSessionId)
+    if (executing && executing.planId !== record.planId) {
+      return {
+        ok: false,
+        code: 'plan_execution_in_progress',
+        reason: 'EDA Context Bridge gate: another approved edit plan is currently executing for this ADS session.',
+      }
+    }
     return { ok: true, plan: record }
   }
 
   recordPanelDecision(planId, sessionKey, decision) {
+    if (decision === 'approve') {
+      return {
+        ok: false,
+        code: 'programmatic_approval_disabled',
+        error: 'Web API pre-approval is disabled; approve only via the native DSH interactive approval prompt.',
+      }
+    }
     const check = this.getPlanForGate(planId, sessionKey)
     if (!check.ok) {
       return { ok: false, error: check.reason, code: check.code }
     }
     if (decision === 'reject') {
       check.plan.status = 'rejected'
-      check.plan.approvedViaPanel = false
+      check.plan.finalizedAt = new Date(this.#nowFn()).toISOString()
       return { ok: true, plan: this.toPublicView(check.plan) }
     }
-    if (decision === 'approve') {
-      check.plan.approvedViaPanel = true
-      return { ok: true, plan: this.toPublicView(check.plan) }
-    }
-    return { ok: false, error: 'decision must be "approve" or "reject"', code: 'invalid_decision' }
+    return { ok: false, error: 'decision must be "reject"', code: 'invalid_decision' }
   }
 
-  consumeForExecution(planId, sessionKey) {
-    const check = this.getPlanForGate(planId, sessionKey)
+  consumeForExecution(planId, sessionKey, currentBindingKey = null) {
+    const check = this.getPlanForGate(planId, sessionKey, currentBindingKey)
     if (!check.ok) return check
     check.plan.status = 'executing'
     return { ok: true, plan: check.plan }
   }
 
-  finalizeExecution(planId, finalStatus) {
+  markApprovalOutcome(planId, sessionKey, status) {
+    const record = this.#plans.get(String(planId ?? '').trim())
+    if (!record || record.sessionKey !== sessionKey) return
+    if (record.status === 'pending') {
+      record.status = status
+      record.finalizedAt = new Date(this.#nowFn()).toISOString()
+    }
+  }
+
+  finalizeExecution(planId, finalStatus, outcomeDetails = null) {
     const record = this.#plans.get(planId)
     if (!record) return
     record.status = finalStatus
+    record.finalizedAt = new Date(this.#nowFn()).toISOString()
+    record.outcomeDetails = outcomeDetails
+    if (finalStatus === 'unknown' || finalStatus === 'partial') {
+      this.#unresolvedBySession.set(record.sessionKey, Object.freeze({
+        planId: record.planId,
+        outcome: finalStatus,
+        adsSessionId: record.adsSessionId,
+        workspace: record.workspace,
+        design: record.design,
+        includeSave: record.includeSave,
+        operations: record.operations,
+        reasonCode: outcomeDetails?.reason_code ?? finalStatus,
+        recordedAt: record.finalizedAt,
+      }))
+    }
+  }
+
+  getUnresolvedOutcome(sessionKey) {
+    return this.#unresolvedBySession.get(sessionKey) ?? null
+  }
+
+  getLastReconciliation(sessionKey) {
+    return this.#reconciledHistory.get(sessionKey) ?? null
+  }
+
+  reconcileFromSchematicRead(sessionKey, readResult) {
+    const unresolved = this.#unresolvedBySession.get(sessionKey)
+    if (!unresolved) return null
+    if (!readResult?.ok || !readResult.design) return null
+    if (
+      readResult.design.library !== unresolved.design.library ||
+      readResult.design.cell !== unresolved.design.cell ||
+      readResult.design.view !== unresolved.design.view
+    ) {
+      return null
+    }
+    if (unresolved.workspace && readResult.workspace && readResult.workspace !== unresolved.workspace) {
+      return null
+    }
+
+    const instByName = new Map()
+    for (const inst of readResult.instances ?? []) {
+      instByName.set(inst.name, inst)
+    }
+
+    const observedOps = []
+    let allObserved = true
+    let allMatchedProposed = true
+    let allMatchedBefore = true
+
+    for (const op of unresolved.operations ?? []) {
+      const inst = instByName.get(op.instance)
+      if (!inst) {
+        allObserved = false
+        allMatchedProposed = false
+        allMatchedBefore = false
+        observedOps.push({
+          instance: op.instance,
+          parameter: op.parameter,
+          kind: op.kind,
+          before_value: op.current_value,
+          proposed_value: op.proposed_value,
+          observed_value: null,
+          status: readResult.truncated?.instances ? 'truncated_unobserved' : 'instance_missing',
+        })
+        continue
+      }
+      const rawVal = op.kind === 'var'
+        ? inst.vars?.[op.parameter]
+        : (inst.raw_params?.[op.parameter] ?? inst.params?.[op.parameter])
+      const obsStr = rawVal !== undefined && rawVal !== null ? String(rawVal) : null
+      const matchesProposed = obsStr === op.proposed_value
+      const matchesBefore = obsStr === op.current_value
+      if (!matchesProposed) allMatchedProposed = false
+      if (!matchesBefore) allMatchedBefore = false
+      observedOps.push({
+        instance: op.instance,
+        parameter: op.parameter,
+        kind: op.kind,
+        before_value: op.current_value,
+        proposed_value: op.proposed_value,
+        observed_value: obsStr,
+        status: matchesProposed ? 'matches_proposed' : matchesBefore ? 'matches_before' : 'other_value',
+      })
+    }
+
+    if (!allObserved && readResult.truncated?.instances) {
+      return {
+        reconciled: false,
+        reason_code: 'reconciliation_read_truncated',
+        plan_id: unresolved.planId,
+        observations: observedOps,
+      }
+    }
+
+    let classification = 'reconciled_partial_or_changed'
+    if (unresolved.operations.length === 0) {
+      classification = readResult.modified === false ? 'reconciled_saved_clean' : 'reconciled_still_modified'
+    } else if (allMatchedProposed) {
+      classification = 'reconciled_applied'
+    } else if (allMatchedBefore) {
+      classification = 'reconciled_no_change'
+    }
+
+    const report = Object.freeze({
+      reconciled: true,
+      plan_id: unresolved.planId,
+      prior_outcome: unresolved.outcome,
+      classification,
+      provenance: readResult.provenance ?? 'unknown',
+      observed_modified: typeof readResult.modified === 'boolean' ? readResult.modified : null,
+      observed_fingerprint_sha256: readResult.fingerprint_sha256 ?? null,
+      observations: Object.freeze(observedOps),
+      reconciled_at: new Date(this.#nowFn()).toISOString(),
+    })
+
+    this.#unresolvedBySession.delete(sessionKey)
+    this.#reconciledHistory.set(sessionKey, report)
+    const planRecord = this.#plans.get(unresolved.planId)
+    if (planRecord) {
+      planRecord.outcomeDetails = {
+        ...(planRecord.outcomeDetails ?? {}),
+        reconciliation: report,
+      }
+    }
+    return report
   }
 
   invalidatePendingForSession(sessionKey, nextActiveDesign = null) {
+    const nowIso = new Date(this.#nowFn()).toISOString()
     for (const record of this.#plans.values()) {
-      if (record.sessionKey !== sessionKey || record.status !== 'pending') continue
+      if (record.sessionKey !== sessionKey) continue
+      this.#expireIfNeeded(record)
+      if (record.status !== 'pending') continue
       if (!nextActiveDesign) {
         record.status = 'invalidated'
-        record.approvedViaPanel = false
+        record.finalizedAt = nowIso
         continue
       }
       if (
@@ -176,18 +437,27 @@ export class EditPlanStore {
         record.design.view !== nextActiveDesign.view
       ) {
         record.status = 'invalidated'
-        record.approvedViaPanel = false
+        record.finalizedAt = nowIso
       }
     }
   }
 
   getPendingForSession(sessionKey) {
     for (const record of this.#plans.values()) {
-      if (record.sessionKey === sessionKey && record.status === 'pending') {
+      if (record.sessionKey !== sessionKey) continue
+      this.#expireIfNeeded(record)
+      if (record.status === 'pending') {
         return this.toPublicView(record)
       }
     }
     return null
+  }
+
+  getPlanStatus(planId) {
+    const record = this.#plans.get(planId)
+    if (!record) return null
+    this.#expireIfNeeded(record)
+    return this.toPublicView(record)
   }
 
   toPublicView(record) {
@@ -201,8 +471,9 @@ export class EditPlanStore {
       includeSave: record.includeSave,
       summary: record.summary,
       createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
       status: record.status,
-      approvedViaPanel: record.approvedViaPanel,
+      finalizedAt: record.finalizedAt,
     }
   }
 }

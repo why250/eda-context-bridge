@@ -50,6 +50,11 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
   const contexts = new Map()
   const preStepHooks = []
   const disposers = []
+  const liveAgents = new Map([
+    ['sess-A', { id: 'sess-A', session: { header: {} } }],
+    ['sess-B', { id: 'sess-B', session: { header: {} } }],
+    ['sub-1', { id: 'sub-1', session: { header: { origin: 'subagent' } } }],
+  ])
 
   const cordisCtx = {
     effect(fn) {
@@ -68,6 +73,23 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
       if (service === 'workspaceRegistry') {
         return {
           list: () => [{ id: 'ws-1', path: wsDir, sessionIds: ['sess-A', 'sess-B'] }],
+        }
+      }
+      if (service === 'connection') {
+        return {
+          admit(req) {
+            if (req.headers?.['x-test-auth'] !== 'owner-ok') {
+              return { rejection: 401 }
+            }
+            return { peer: { principal: { kind: 'owner' } } }
+          },
+        }
+      }
+      if (service === 'agents') {
+        return {
+          get(id) {
+            return liveAgents.get(id)
+          },
         }
       }
       return undefined
@@ -114,9 +136,25 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
     activeCellByCall = 'LNA_SessionB'
     const injectedB = await runTurn('sess-B', 1)
 
+    const authHeaders = { 'x-test-auth': 'owner-ok' }
+
+    // Unauthenticated request must fail closed with 401!
+    const unauthRes = await fetch(`${baseUrl}/status?sessionId=sess-A`)
+    assert.equal(unauthRes.status, 401)
+
+    // Subagent or unknown session must be rejected with 403!
+    const subStatusRes = await fetch(`${baseUrl}/status?sessionId=sub-1`, { headers: authHeaders })
+    assert.equal(subStatusRes.status, 403)
+    const unknownPostRes = await fetch(`${baseUrl}/toggle`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'nonexistent-sess', enabled: false }),
+    })
+    assert.equal(unknownPostRes.status, 403)
+
     // Verify zero session crossover and exact match with injected contextText
-    const statusA = await (await fetch(`${baseUrl}/status?sessionId=sess-A`)).json()
-    const statusB = await (await fetch(`${baseUrl}/status?sessionId=sess-B`)).json()
+    const statusA = await (await fetch(`${baseUrl}/status?sessionId=sess-A`, { headers: authHeaders })).json()
+    const statusB = await (await fetch(`${baseUrl}/status?sessionId=sess-B`, { headers: authHeaders })).json()
 
     assert.equal(statusA.ok, true)
     assert.equal(statusA.snapshot.active_design.cell, 'OTA_SessionA')
@@ -131,7 +169,7 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
     const toggleRes = await (
       await fetch(`${baseUrl}/toggle`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: 'sess-A', enabled: false }),
       })
     ).json()
@@ -140,7 +178,7 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
     assert.equal(toggleRes.snapshot, null)
     assert.equal(toggleRes.contextText, '')
 
-    const statusB2 = await (await fetch(`${baseUrl}/status?sessionId=sess-B`)).json()
+    const statusB2 = await (await fetch(`${baseUrl}/status?sessionId=sess-B`, { headers: authHeaders })).json()
     assert.equal(statusB2.enabled, true)
     assert.equal(statusB2.snapshot.active_design.cell, 'LNA_SessionB')
 
@@ -153,7 +191,7 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
     const refreshRes = await (
       await fetch(`${baseUrl}/refresh`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: 'sess-B' }),
       })
     ).json()
@@ -164,6 +202,7 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
     const csrfRes = await fetch(`${baseUrl}/toggle`, {
       method: 'POST',
       headers: {
+        ...authHeaders,
         'Content-Type': 'application/json',
         'Sec-Fetch-Site': 'cross-site',
       },
@@ -173,7 +212,7 @@ test('M3 web routes: indicator matches injected snapshot, zero session crossover
 
     const badCtRes = await fetch(`${baseUrl}/toggle`, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
+      headers: { ...authHeaders, 'Content-Type': 'text/plain' },
       body: JSON.stringify({ sessionId: 'sess-B', enabled: false }),
     })
     assert.equal(badCtRes.status, 415)

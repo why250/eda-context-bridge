@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: M0–M6 verified within their recorded test scopes (2026-12-06); M7 planned. Real LLM reasoning and full interactive simulation-loop acceptance remain separate from loopback tool-chain evidence. [Product vision](product-vision.md) defines target UX.
+Status: M0–M7A verified within their recorded test scopes (2026-12-06); M7B–M7D planned. Real LLM reasoning and full interactive simulation-loop acceptance remain separate from loopback tool-chain evidence. [Product vision](product-vision.md) defines target UX.
 
 | Milestone | Deliverable | Exit gate |
 |---|---|---|
@@ -12,8 +12,8 @@ Status: M0–M6 verified within their recorded test scopes (2026-12-06); M7 plan
 | M5 | Approved action round trip (**DONE**: [M5 report](reports/M5-approved-action-round-trip.md)) | On disposable design only, verified enforcement for every enabled mutation route, preview exact target/change, explicit approval, revalidate and modify through official MCP, read back GUI result; rejection/stale-state/bypass tests pass. See [editing contract](approved-editing.md). |
 | M6 | DDS result display context and inspection (**DONE**: [M6 report](reports/M6-dds-context-and-inspection.md)) | Detect active `.dds` window as a peer document, read live/saved `.dds` pages/plots/traces/markers/equations and bounded `.ds` dataset statistics/samples, and allow on-demand DDS/dataset reads from schematic/layout turns without changing active focus. |
 
-| M7A | Approved execution hardening (**NEXT**) | Verify plan-bound approval, design identity/state fingerprints, restricted tool surface, safe dispatch and uncertain-outcome reconciliation; no new write routes before this gate. |
-| M7B | Result provenance and precise metrics (**PLANNED**) | Distinguish verified source vs candidate and matched vs stale/unknown data; bounded deterministic frequency/metric queries on a known fixture. |
+| M7A | Approved execution hardening (**DONE**: [M7A report](reports/M7A-approved-execution-hardening.md)) | Verify plan-bound approval, design identity/state fingerprints, restricted tool surface, safe dispatch and uncertain-outcome reconciliation; no new write routes before this gate. |
+| M7B | Result provenance and precise metrics (**NEXT**) | Distinguish verified source vs candidate and matched vs stale/unknown data; bounded deterministic frequency/metric queries on a known fixture. |
 | M7C | Single approved simulation action (**PLANNED**) | Discover supported native APIs, then prove one explicit approved run on a disposable schematic with identifiable completion and dataset receipt; manual fallback is not a pass. |
 | M7D | Real user workflow and productization (**PLANNED**) | Real model in DSH Web, original and modified circuit/results comparison, separate evidence and inference, documented install and resource/privacy limits. |
 

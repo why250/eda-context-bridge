@@ -16,11 +16,17 @@ function runPythonM5Scenario({
   r1Initial = '50 Ohm',
   r2Initial = '100 Ohm',
   varInitial = '1.2 V',
+  fakePid = 4242,
+  fakeHost = 'ads-host',
+  workspacePath = '/private/Disp_wrk',
 }) {
   const py = `
-import sys, types
+import os, socket, sys, types
 from pathlib import Path
 from types import SimpleNamespace
+
+os.getpid = lambda: ${Number(fakePid)}
+socket.gethostname = lambda: ${JSON.stringify(fakeHost)}
 
 class FakeParam:
     def __init__(self, name, val, fail_on=None):
@@ -50,13 +56,18 @@ class FakeParamMap:
         return self._d[k]
 
 class FakeInst:
-    def __init__(self, name, params=None, is_var=False, vars_dict=None):
+    def __init__(self, name, params=None, is_var=False, vars_dict=None, inst_terms=None):
         self.name = name
         self.library_name = "ads_rflib"
         self.cell_name = "R"
         self.view_name = "symbol"
         self.parameters = FakeParamMap(params or {})
         self.is_var_instance = is_var
+        self.is_deactivated = False
+        self.origin = "(0, 0)"
+        self.angle = 0.0
+        self.mirror = ""
+        self.inst_terms = inst_terms if inst_terms is not None else []
         self.vars = vars_dict if vars_dict is not None else {}
         self.callbacks_called = []
         self.annot_updated = 0
@@ -65,8 +76,16 @@ class FakeInst:
     def update_item_annotation(self):
         self.annot_updated += 1
 
-r1 = FakeInst("R1", {"R": FakeParam("R", ${JSON.stringify(r1Initial)})})
-r2 = FakeInst("R2", {"R": FakeParam("R", ${JSON.stringify(r2Initial)}, fail_on="BAD_FORM")})
+net_in = SimpleNamespace(name="net_in", is_global=False, is_global_ground=False)
+net_out = SimpleNamespace(name="net_out", is_global=False, is_global_ground=False)
+
+r1 = FakeInst("R1", {"R": FakeParam("R", ${JSON.stringify(r1Initial)})}, inst_terms=[
+    SimpleNamespace(is_numbered=True, term_number=1, term_name="", net=net_in),
+    SimpleNamespace(is_numbered=True, term_number=2, term_name="", net=net_out),
+])
+r2 = FakeInst("R2", {"R": FakeParam("R", ${JSON.stringify(r2Initial)}, fail_on="BAD_FORM")}, inst_terms=[
+    SimpleNamespace(is_numbered=True, term_number=1, term_name="", net=net_out),
+])
 v1 = FakeInst("VAR1", is_var=True, vars_dict={"Vbias": ${JSON.stringify(varInitial)}})
 inst_map = {"R1": r1, "R2": r2, "VAR1": v1}
 
@@ -101,7 +120,9 @@ dsn = SimpleNamespace(
     view_name="schematic",
     is_schematic=True,
     instances=[r1, r2, v1],
-    nets=[object(), object()],
+    nets=[net_in, net_out],
+    terms=[],
+    shapes=[],
     find_instance=lambda n: inst_map.get(n),
     save_design=_save,
 )
@@ -121,10 +142,19 @@ sys.modules["keysight"] = ks
 sys.modules["keysight.ads"] = ks_ads
 sys.modules["keysight.ads.de"] = ks_de
 
+class _FakePath:
+    def __init__(self, p):
+        self._p = p
+        self.name = p.rstrip("/").split("/")[-1]
+    def resolve(self):
+        return self
+    def __str__(self):
+        return self._p
+
 de = SimpleNamespace(
     is_pde_app=lambda: True,
     workspace_is_open=lambda: True,
-    active_workspace=lambda: SimpleNamespace(path=Path("/private/Disp_wrk")),
+    active_workspace=lambda: SimpleNamespace(path=_FakePath(${JSON.stringify(workspacePath)})),
     library_is_read_only=lambda lib: False,
 )
 db = SimpleNamespace(Transaction=Transaction)
@@ -226,16 +256,24 @@ test('M5 Python queries: read-only inspect, atomic apply + read-back without imp
   assert.equal(paramDrifted.finalState.r1, '60 Ohm')
 
   // 5. Partial failure mid-plan: R1 succeeds ("75 Ohm"), R2 fails ("BAD_FORM") -> db.Transaction rolls back R1 to "50 Ohm"!
+  const inspRollback = runPythonM5Scenario({
+    code: buildInspectSchematicEditPlanQuery({
+      expectedWorkspace: 'Disp_wrk',
+      library: 'Disp_lib',
+      cell: 'OTA_Disp',
+      operations: [
+        { instance: 'R1', kind: 'param', parameter: 'R', proposed_value: '75 Ohm' },
+        { instance: 'R2', kind: 'param', parameter: 'R', proposed_value: 'BAD_FORM' },
+      ],
+    }),
+  })
   const rolledBack = runPythonM5Scenario({
     code: buildApplyApprovedSchematicPlanQuery({
       expectedWorkspace: 'Disp_wrk',
       library: 'Disp_lib',
       cell: 'OTA_Disp',
-      preconditions: { instance_count: 3, net_count: 2, modified_before: false },
-      operations: [
-        { instance: 'R1', kind: 'param', parameter: 'R', current_value: '50 Ohm', proposed_value: '75 Ohm' },
-        { instance: 'R2', kind: 'param', parameter: 'R', current_value: '100 Ohm', proposed_value: 'BAD_FORM' },
-      ],
+      preconditions: inspRollback.payload.preconditions,
+      operations: inspRollback.payload.operations,
       includeSave: false,
     }),
   })
@@ -247,12 +285,20 @@ test('M5 Python queries: read-only inspect, atomic apply + read-back without imp
   assert.equal(rolledBack.finalState.modified, false)
 
   // 6. Explicit separate save plan (`operations: []`, `includeSave: true`)
+  const inspSave = runPythonM5Scenario({
+    code: buildInspectSchematicEditPlanQuery({
+      expectedWorkspace: 'Disp_wrk',
+      library: 'Disp_lib',
+      cell: 'OTA_Disp',
+      operations: [],
+    }),
+  })
   const savedOnly = runPythonM5Scenario({
     code: buildApplyApprovedSchematicPlanQuery({
       expectedWorkspace: 'Disp_wrk',
       library: 'Disp_lib',
       cell: 'OTA_Disp',
-      preconditions: { instance_count: 3, net_count: 2, modified_before: true },
+      preconditions: inspSave.payload.preconditions,
       operations: [],
       includeSave: true,
     }),
@@ -271,6 +317,8 @@ test('M5 dispatch enforcement: ask/reject/approve lifecycle, single-use replay d
   const tools = new Map()
   const preStepHooks = []
   const preExecHooks = []
+  const toolGuards = []
+  const toolResultHooks = []
 
   const ctx = {
     effect(fn) { fn() },
@@ -279,29 +327,51 @@ test('M5 dispatch enforcement: ask/reject/approve lifecycle, single-use replay d
     on(ev, fn) {
       if (ev === 'agent/pre-step') preStepHooks.push(fn)
       if (ev === 'tools/pre-execute') preExecHooks.push(fn)
+      if (ev === 'tools/result') toolResultHooks.push(fn)
+      return () => {}
     },
     tools: {
       register(def) { tools.set(def.name, def); return () => {} },
       get(n) { return tools.get(n) },
+      guard(fn) { toolGuards.push(fn); return () => {} },
       async execute({ calls, agent }) {
         const call = calls[0]
         const args = JSON.parse(call.arguments || '{}')
-        const exec = { id: call.id, callId: call.id, name: call.name, arguments: args, agent }
+        const exec = { id: call.id, callId: call.id, token: Symbol('exec'), name: call.name, arguments: args, agent }
         let idx = 0
         const next = async () => (idx < preExecHooks.length ? preExecHooks[idx++](exec, next) : { kind: 'allow' })
         const decision = await next()
         if (decision?.kind === 'deny') {
-          return { results: [{ callId: call.id, result: { isError: true, gate: 'deny', reason: decision.reason } }] }
+          const out = { isError: true, gate: 'deny', reason: decision.reason }
+          for (const h of toolResultHooks) h(exec, out)
+          return { results: [{ callId: call.id, result: out }] }
         }
         if (decision?.kind === 'ask') {
           askCount += 1
           if (approvalPolicy === 'reject') {
-            return { results: [{ callId: call.id, result: { isError: true, gate: 'rejected', reason: 'User rejected' } }] }
+            const out = {
+              isError: true,
+              gate: 'rejected',
+              reason: 'User rejected',
+              error: { message: 'User rejected', info: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } },
+            }
+            for (const h of toolResultHooks) h(exec, out)
+            return { results: [{ callId: call.id, result: out }] }
+          }
+        }
+        for (const g of toolGuards) {
+          const gd = g(exec)
+          if (gd) {
+            const out = { isError: true, gate: 'deny', reason: typeof gd === 'string' ? gd : gd.reason }
+            for (const h of toolResultHooks) h(exec, out)
+            return { results: [{ callId: call.id, result: out }] }
           }
         }
         const def = tools.get(call.name)
         const val = await def.execute(args, { agent })
-        return { results: [{ callId: call.id, result: { isError: false, value: val } }] }
+        const okOut = { isError: false, value: val }
+        for (const h of toolResultHooks) h(exec, okOut)
+        return { results: [{ callId: call.id, result: okOut }] }
       },
     },
   }
@@ -336,7 +406,16 @@ test('M5 dispatch enforcement: ask/reject/approve lifecycle, single-use replay d
             ok: true,
             workspace: 'Disp_wrk',
             design: { library: 'Disp_lib', cell: currentCell, view: 'schematic' },
-            preconditions: { instance_count: 2, net_count: 2, modified_before: false },
+            preconditions: {
+              instance_count: 2,
+              net_count: 2,
+              modified_before: false,
+              fingerprint_sha256: 'a'.repeat(64),
+              workspace_path_sha256: 'b'.repeat(64),
+              process_pid: 77,
+              process_host: 'ads-host',
+              target_identities: { R1: { master: 'ads_rflib:R:symbol', is_var: false, is_deactivated: false, connections: [] } },
+            },
             operations: [{ instance: 'R1', master: 'ads_rflib:R:symbol', kind: 'param', parameter: 'R', current_value: '50 Ohm', current_display: '50 Ohm', proposed_value: '100 Ohm' }],
           })}\n`,
         }

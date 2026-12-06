@@ -107,21 +107,28 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
 
   const sessionId = pluginConfig.sessionId ?? fileCfg.sessionId ?? null
   const workspace = pluginConfig.workspace ?? fileCfg.workspace ?? null
+  const workspacePathOverride = pluginConfig.workspacePath ?? fileCfg.workspacePath ?? null
   const allowSingleSessionAutoBind = Boolean(
     pluginConfig.allowSingleSessionAutoBind ?? fileCfg.allowSingleSessionAutoBind ?? false
   )
   const timeoutMs = Number(pluginConfig.timeoutMs ?? fileCfg.timeoutMs ?? 5000) || 5000
   const enabled = pluginConfig.enabled ?? fileCfg.enabled ?? true
+  const rawActionMode = pluginConfig.actionMode ?? fileCfg.actionMode ?? 'approved-only'
+  const actionMode = rawActionMode === 'read-only' ? 'read-only' : 'approved-only'
+  const planTtlMs = pluginConfig.planTtlMs ?? fileCfg.planTtlMs ?? undefined
 
   return {
     ok: true,
     enabled: Boolean(enabled),
     mcpConfigPath,
     timeoutMs,
+    actionMode,
+    planTtlMs,
     binding: createSessionBinding({
       serverName,
       sessionId,
       workspace,
+      workspacePath: workspacePathOverride,
       allowSingleSessionAutoBind,
     }),
   }
@@ -148,13 +155,18 @@ function normalizeDshToolEntry(entry, fullName) {
 
 /**
  * Create an `mcpCaller` targeting DSH's `ctx.tools` registry when `mcp__<server>__*`
- * tools are mounted, supporting both DSH 0.2.1 single-call and 0.2.2+/0.2.3 batch
- * `ctx.tools.execute` contracts and tagging internal `callId`s for `safety-gate.mjs`.
+ * tools are mounted, selecting between DSH 0.2.1 single-call and 0.2.2+/0.2.3 batch
+ * `ctx.tools.execute` contracts ONLY on the harmless read-only `list_sessions` probe.
+ * Never falls back from batch to single-call on side-effecting calls (`execute_python`,
+ * `connect_session`, `disconnect_session`).
  */
 export function createDshToolsMcpCaller(ctx, serverName, internalCallIds) {
   let detectedContract = null // 'batch' | 'single'
 
   return {
+    getDetectedContract() {
+      return detectedContract
+    },
     async callTool(toolName, args = {}, { signal } = {}) {
       const fullName = `mcp__${serverName}__${toolName}`
       const def = ctx?.tools?.get?.(fullName)
@@ -162,12 +174,25 @@ export function createDshToolsMcpCaller(ctx, serverName, internalCallIds) {
         throw new Error(`DSH tool ${fullName} is not registered`)
       }
       const effectiveSignal = signal ?? new AbortController().signal
+      if (effectiveSignal.aborted) {
+        throw new Error(`DSH tool ${fullName} aborted before dispatch`)
+      }
+
+      if (detectedContract === null && toolName !== 'list_sessions') {
+        throw new Error(
+          `DSH tool-call contract is not yet verified; refusing to dispatch "${toolName}" before a harmless list_sessions probe`
+        )
+      }
+
       const callId = `edactx-internal-${crypto.randomUUID()}`
       internalCallIds.add(callId)
       try {
-        if (detectedContract !== 'single') {
+        if (detectedContract === null) {
+          // Harmless `list_sessions` contract detection probe only
+          let batchRes = null
+          let batchShapeRejected = false
           try {
-            const batchRes = await ctx.tools.execute({
+            batchRes = await ctx.tools.execute({
               calls: [
                 {
                   type: 'tool-call',
@@ -182,10 +207,43 @@ export function createDshToolsMcpCaller(ctx, serverName, internalCallIds) {
               detectedContract = 'batch'
               return normalizeDshToolEntry(batchRes.results[0]?.result, fullName)
             }
-          } catch {
-            // Single-call DSH hosts (e.g. 0.2.1-rc.5) throw or reject batch envelopes.
+            batchShapeRejected = true
+          } catch (err) {
+            if (effectiveSignal.aborted) {
+              throw err
+            }
+            batchShapeRejected = true
           }
-          detectedContract = 'single'
+
+          if (batchShapeRejected && !effectiveSignal.aborted) {
+            detectedContract = 'single'
+            const singleRes = await ctx.tools.execute({
+              callId,
+              name: fullName,
+              arguments: args ?? {},
+              signal: effectiveSignal,
+            })
+            return normalizeDshToolEntry(singleRes, fullName)
+          }
+          throw new Error(`Unable to determine DSH tool-call contract on ${fullName}`)
+        }
+
+        if (detectedContract === 'batch') {
+          const batchRes = await ctx.tools.execute({
+            calls: [
+              {
+                type: 'tool-call',
+                id: callId,
+                name: fullName,
+                arguments: JSON.stringify(args ?? {}),
+              },
+            ],
+            signal: effectiveSignal,
+          })
+          if (!batchRes || !Array.isArray(batchRes.results)) {
+            throw new Error(`Invalid batch tool result from DSH for ${fullName}`)
+          }
+          return normalizeDshToolEntry(batchRes.results[0]?.result, fullName)
         }
 
         const singleRes = await ctx.tools.execute({

@@ -1,32 +1,82 @@
-// Enforceable tool-dispatch gate (`tools/pre-execute` waterfall) for M2–M5:
+// Enforceable tool-dispatch gate (`tools/pre-execute` + monotonic `ctx.tools.guard`)
+// for M2–M7A:
 //
-// 1. Hard-denies unmediated write/bypass channels:
-//    - Direct model calls to `mcp__*__(execute_python|start_local_session)`
-//    - Shell calls (`bash`, `pwsh`, `sh`, `cmd`, `local_exec`) invoking `ssh`,
-//      `ads-mcp`, or `hpeesofsim` directly (preventing shell/SSH bypass of the
-//      plan-bound approval boundary).
-// 2. Enforces single-plan human-in-the-loop approval on `ads_apply_approved_edits`:
-//    - Denies unknown, forged, cross-session, rejected, superseded, invalidated,
-//      or already-consumed `plan_id`s.
-//    - Holds valid pending plans behind DSH's native `{ kind: 'ask', reason,
-//      displayReason }` approval prompt (which fails closed when rejected,
-//      when headless without an approval responder, and under `danger-full-access`),
-//      unless already explicitly approved by the engineer via the same-origin
-//      DSH Web Context Panel (`/eda-context/api/plan-decision`).
+// - In `'approved-only'` (the restricted action-enabled profile):
+//   1. Unconditionally denies unmediated execution, file-mutation, PTY, PTC,
+//      workflow, subagent, and direct MCP control/Python routes (`bash`, `pwsh`,
+//      `write`, `edit`, `apply_patch`, `str_replace_editor`, `run_code`,
+//      `workflow`, `terminal_*`, `subagent*`, `plugin_manager`, `mcp__*`, etc.)
+//      rather than relying on regex command classification.
+//   2. Denies nested programmatic execution (`exec.parent !== undefined`) and
+//      delegated subagents (`origin === 'subagent'`) on proposal/apply tools.
+//   3. Enforces single-plan human-in-the-loop approval on
+//      `ads_apply_approved_edits`, holding valid pending plans behind DSH's
+//      native `{ kind: 'ask', reason, displayReason }` (`ctx.approval`) prompt
+//      and verifying monotonic guard + `tools/result` audit transitions.
+// - In `'read-only'` mode (or when monotonic `ctx.tools.guard` is unavailable):
+//   Blocks all ADS write proposal and execution tools (`action_mode_read_only`),
+//   while still blocking direct `mcp__*__(execute_python|...)` and shell
+//   `ssh`/`ads-mcp`/`hpeesofsim` bypasses.
 
 import { formatPlanApprovalPrompt } from './plan-store.mjs'
 
-const ADS_MCP_MUTABLE_TOOL_RE = /^mcp__[^_].*__(execute_python|start_local_session)$/
+const ADS_MCP_MUTABLE_TOOL_RE = /^mcp__[^_].*__(execute_python|start_local_session|connect_session|disconnect_session)$/
+const MCP_TOOL_RE = /^mcp__[^_].*__([A-Za-z0-9_-]+)$/
+const ALLOWED_READ_ONLY_MCP_SUFFIXES = new Set(['search_docs', 'get_docs'])
+
+export const UNMEDIATED_ACTION_BYPASS_TOOLS = new Set([
+  'bash',
+  'pwsh',
+  'sh',
+  'cmd',
+  'local_exec',
+  'terminal_open',
+  'terminal_send',
+  'terminal_list',
+  'terminal_read',
+  'terminal_close',
+  'terminal_signal',
+  'write',
+  'edit',
+  'apply_patch',
+  'str_replace_editor',
+  'create_worktree',
+  'run_code',
+  'workflow',
+  'ralph',
+  'plugin_manager',
+  'schedule_create',
+  'schedule_edit',
+  'subagent',
+  'subagent_fork',
+  'send_message',
+  'web_fetch',
+  'stagehand_act',
+  'stagehand_navigate',
+])
+
+export const WRITE_PLAN_TOOLS = new Set([
+  'ads_propose_schematic_edits',
+  'ads_propose_save_design',
+  'ads_apply_approved_edits',
+])
+
 const SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'cmd', 'local_exec'])
 const SHELL_BYPASS_RE = /(^|[^A-Za-z0-9_.-])(ssh|ads-mcp|hpeesofsim)(\.exe)?(\s|["']|$)/i
 
 const DEFAULT_SESSION_KEY = '__default__'
 
 export const RAW_ADS_PYTHON_DENY_REASON =
-  'EDA Context Bridge gate: direct calls to execute_python / start_local_session are denied to prevent unapproved ADS mutations or headless session drift. Use ads_read_active_schematic / ads_read_active_layout / ads_read_active_dds / ads_read_dds / ads_read_dataset for reads, or ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits.'
+  'EDA Context Bridge gate: direct calls to execute_python / start_local_session / connect_session / disconnect_session are denied to prevent unapproved ADS mutations or session drift. Use ads_read_active_schematic / ads_read_active_layout / ads_read_active_dds / ads_read_dds / ads_read_dataset for reads, or ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits.'
 
 export const SHELL_ADS_BYPASS_DENY_REASON =
   'EDA Context Bridge gate: invoking ssh, ads-mcp, or ADS batch binaries through a shell tool is denied so all ADS access stays within the session-bound, approval-enforced MCP channel.'
+
+export const UNMEDIATED_PROFILE_DENY_REASON =
+  'EDA Context Bridge gate: unmediated shell, file-mutation, terminal, PTC, workflow, plugin-manager, and subagent tools are disabled in the restricted approved-only EDA action profile.'
+
+export const READ_ONLY_ACTION_DENY_REASON =
+  'EDA Context Bridge gate: ADS write actions are disabled because this session is running in read-only mode or host monotonic guard enforcement is unavailable.'
 
 function parseExecArgs(rawArgs) {
   if (typeof rawArgs === 'string') {
@@ -45,32 +95,88 @@ function sessionKeyFromAgent(agent) {
   return typeof agent?.id === 'string' && agent.id.trim() ? agent.id.trim() : DEFAULT_SESSION_KEY
 }
 
-/**
- * Evaluate a pending tool execution on the DSH `tools/pre-execute` waterfall.
- * @param {object} exec
- * @param {Set<string>} internalCallIds
- * @param {import('./plan-store.mjs').EditPlanStore} [planStore]
- * @returns {{ kind: 'deny', reason: string } | { kind: 'ask', reason: string, displayReason: { en: string, zh: string } } | null}
- */
-export function decideToolDispatchGate(exec, internalCallIds, planStore = null) {
-  if (!exec || typeof exec.name !== 'string') return null
+function isVerifiedInternalCall(exec, internalCallIds) {
+  const callId = exec?.id ?? exec?.callId ?? null
+  if (!callId || !internalCallIds?.has(callId)) return false
+  // Internal provider calls execute on the host context without an agent or PTC parent.
+  if (exec.agent !== undefined && exec.agent !== null) return false
+  if (exec.parent !== undefined && exec.parent !== null) return false
+  return true
+}
 
-  const callId = exec.id ?? exec.callId ?? null
-  if (callId && internalCallIds?.has(callId)) {
+function isSubagentExecution(exec) {
+  return exec?.agent?.session?.header?.origin === 'subagent'
+}
+
+function isNestedPtcExecution(exec) {
+  return exec?.parent !== undefined && exec?.parent !== null
+}
+
+function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
+  if (!exec || typeof exec.name !== 'string') return null
+  if (isVerifiedInternalCall(exec, internalCallIds)) {
     return null
   }
+
+  const actionMode = typeof options.getActionMode === 'function'
+    ? options.getActionMode()
+    : (options.actionMode ?? 'approved-only')
 
   if (ADS_MCP_MUTABLE_TOOL_RE.test(exec.name)) {
     return { kind: 'deny', reason: RAW_ADS_PYTHON_DENY_REASON }
   }
 
-  if (SHELL_TOOLS.has(exec.name)) {
-    const args = parseExecArgs(exec.arguments)
-    const cmd = String(args.command ?? args.__raw ?? '')
-    if (cmd && SHELL_BYPASS_RE.test(cmd)) {
-      return { kind: 'deny', reason: SHELL_ADS_BYPASS_DENY_REASON }
+  if (actionMode === 'approved-only') {
+    if (MCP_TOOL_RE.test(exec.name)) {
+      const match = MCP_TOOL_RE.exec(exec.name)
+      const suffix = match?.[1] ?? ''
+      if (!ALLOWED_READ_ONLY_MCP_SUFFIXES.has(suffix)) {
+        return {
+          kind: 'deny',
+          reason: `EDA Context Bridge gate: direct MCP tool "${exec.name}" is disabled in the restricted approved-only EDA profile.`,
+        }
+      }
+    } else if (exec.name.startsWith('mcp__')) {
+      return {
+        kind: 'deny',
+        reason: `EDA Context Bridge gate: direct MCP tool "${exec.name}" is disabled in the restricted approved-only EDA profile.`,
+      }
     }
-    return null
+
+    if (UNMEDIATED_ACTION_BYPASS_TOOLS.has(exec.name)) {
+      return {
+        kind: 'deny',
+        reason: `${UNMEDIATED_PROFILE_DENY_REASON} Blocked tool: "${exec.name}".`,
+      }
+    }
+  } else {
+    // Read-only mode: block ADS write/propose tools and keep shell SSH/ADS-MCP guard active.
+    if (WRITE_PLAN_TOOLS.has(exec.name)) {
+      return { kind: 'deny', reason: READ_ONLY_ACTION_DENY_REASON }
+    }
+    if (SHELL_TOOLS.has(exec.name)) {
+      const args = parseExecArgs(exec.arguments)
+      const cmd = String(args.command ?? args.__raw ?? '')
+      if (cmd && SHELL_BYPASS_RE.test(cmd)) {
+        return { kind: 'deny', reason: SHELL_ADS_BYPASS_DENY_REASON }
+      }
+      return null
+    }
+  }
+
+  if (WRITE_PLAN_TOOLS.has(exec.name)) {
+    if (isNestedPtcExecution(exec)) {
+      return {
+        kind: 'deny',
+        reason: `EDA Context Bridge gate: nested programmatic invocation of "${exec.name}" inside run_code is denied.`,
+      }
+    }
+    if (isSubagentExecution(exec)) {
+      return {
+        kind: 'deny',
+        reason: `EDA Context Bridge gate: delegated subagents cannot invoke "${exec.name}".`,
+      }
+    }
   }
 
   if (exec.name === 'ads_apply_approved_edits') {
@@ -79,12 +185,43 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null) 
     }
     const args = parseExecArgs(exec.arguments)
     const sessionKey = sessionKeyFromAgent(exec.agent)
-    const check = planStore.getPlanForGate(args.plan_id, sessionKey)
+    const currentBindingKey = typeof options.getBindingKey === 'function'
+      ? options.getBindingKey(sessionKey)
+      : null
+    const check = planStore.getPlanForGate(args.plan_id, sessionKey, currentBindingKey)
     if (!check.ok) {
       return { kind: 'deny', reason: check.reason }
     }
-    if (check.plan.approvedViaPanel === true) {
-      return null
+  }
+
+  return null
+}
+
+/**
+ * Evaluate a pending tool execution on the DSH `tools/pre-execute` waterfall.
+ * @param {object} exec
+ * @param {Set<string>} internalCallIds
+ * @param {import('./plan-store.mjs').EditPlanStore} [planStore]
+ * @param {object} [options]
+ * @returns {{ kind: 'deny', reason: string } | { kind: 'ask', reason: string, displayReason: { en: string, zh: string } } | null}
+ */
+export function decideToolDispatchGate(exec, internalCallIds, planStore = null, options = {}) {
+  const denied = checkBaseDenials(exec, internalCallIds, planStore, options)
+  if (denied) return denied
+
+  if (exec?.name === 'ads_apply_approved_edits') {
+    const args = parseExecArgs(exec.arguments)
+    const sessionKey = sessionKeyFromAgent(exec.agent)
+    const currentBindingKey = typeof options.getBindingKey === 'function'
+      ? options.getBindingKey(sessionKey)
+      : null
+    const check = planStore.getPlanForGate(args.plan_id, sessionKey, currentBindingKey)
+    if (!check.ok) {
+      return { kind: 'deny', reason: check.reason }
+    }
+    const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
+    if (tokenKey && options.askedTokens) {
+      options.askedTokens.add(tokenKey)
     }
     const prompt = formatPlanApprovalPrompt(check.plan)
     return {
@@ -97,14 +234,86 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null) 
   return null
 }
 
+/**
+ * Monotonic DSH `ctx.tools.guard` backstop evaluated AFTER `tools/pre-execute`
+ * and `ctx.approval.request`. Denials here cannot be overridden by any plugin.
+ */
+export function createMonotonicToolGuard(internalCallIds, planStore = null, options = {}) {
+  return function edaMonotonicGuard(exec) {
+    const denied = checkBaseDenials(exec, internalCallIds, planStore, options)
+    if (denied) {
+      return { reason: denied.reason, info: { name: 'EdaGateError', code: 'EDA_GATE_DENIED' } }
+    }
+    if (exec?.name === 'ads_apply_approved_edits' && options.askedTokens) {
+      const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
+      if (!tokenKey || !options.askedTokens.has(tokenKey)) {
+        return {
+          reason: 'EDA Context Bridge monotonic guard: native approval prompt was bypassed; execution denied.',
+          info: { name: 'EdaGateError', code: 'APPROVAL_GATE_BYPASSED' },
+        }
+      }
+    }
+    return undefined
+  }
+}
+
 // Keep backward-compatible alias for M2/M3 callers
 export const decideReadOnlyGate = decideToolDispatchGate
 
-export function registerReadOnlyGate(ctx, internalCallIds, planStore = null) {
+export function registerSafetyGate(ctx, internalCallIds, planStore = null, options = {}) {
   if (typeof ctx?.on !== 'function') return undefined
-  return ctx.on('tools/pre-execute', async (exec, next) => {
-    const decision = decideToolDispatchGate(exec, internalCallIds, planStore)
-    if (decision) return decision
-    return next()
+  const askedTokens = options.askedTokens ?? new Set()
+  const gateOpts = { ...options, askedTokens }
+  const disposers = []
+
+  const dPre = ctx.on(
+    'tools/pre-execute',
+    async (exec, next) => {
+      const decision = decideToolDispatchGate(exec, internalCallIds, planStore, gateOpts)
+      if (decision) return decision
+      return next()
+    },
+    { prepend: true }
+  )
+  if (typeof dPre === 'function') disposers.push(dPre)
+
+  if (typeof ctx?.tools?.guard === 'function') {
+    const dGuard = ctx.tools.guard(createMonotonicToolGuard(internalCallIds, planStore, gateOpts))
+    if (typeof dGuard === 'function') disposers.push(dGuard)
+  }
+
+  const dResult = ctx.on('tools/result', (exec, result) => {
+    const tokenKey = exec?.token ?? exec?.id ?? exec?.callId ?? null
+    if (tokenKey) askedTokens.delete(tokenKey)
+
+    if (exec?.name === 'ads_apply_approved_edits' && planStore && result?.isError) {
+      const code = result?.error?.info?.code
+      const msg = String(result?.error?.message ?? '')
+      const args = parseExecArgs(exec.arguments)
+      const sessionKey = sessionKeyFromAgent(exec.agent)
+      if (
+        code === 'APPROVAL_REJECTED' ||
+        /^the user rejected tool\b/i.test(msg)
+      ) {
+        planStore.markApprovalOutcome(args.plan_id, sessionKey, 'rejected')
+      } else if (
+        code === 'APPROVAL_CANCELLED' ||
+        code === 'APPROVAL_UNAVAILABLE' ||
+        /^approval for tool\b.*\bwas cancelled$/i.test(msg) ||
+        /\brequires approval\b/i.test(msg)
+      ) {
+        planStore.markApprovalOutcome(args.plan_id, sessionKey, 'invalidated')
+      }
+    }
   })
+  if (typeof dResult === 'function') disposers.push(dResult)
+
+  return () => {
+    while (disposers.length > 0) {
+      const d = disposers.pop()
+      try { d() } catch {}
+    }
+  }
 }
+
+export const registerReadOnlyGate = registerSafetyGate

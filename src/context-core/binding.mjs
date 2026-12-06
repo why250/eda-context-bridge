@@ -14,6 +14,7 @@ export function createSessionBinding({
   serverName,
   sessionId = null,
   workspace = null,
+  workspacePath = null,
   allowSingleSessionAutoBind = false,
 } = {}) {
   const srv = String(serverName ?? '').trim()
@@ -27,6 +28,9 @@ export function createSessionBinding({
       : null,
     workspace: workspace !== null && workspace !== undefined && String(workspace).trim() !== ''
       ? String(workspace).trim()
+      : null,
+    workspacePath: workspacePath !== null && workspacePath !== undefined && String(workspacePath).trim() !== ''
+      ? String(workspacePath).trim()
       : null,
     allowSingleSessionAutoBind: Boolean(allowSingleSessionAutoBind),
   })
@@ -105,6 +109,18 @@ export function resolveTargetSession(sessions, binding) {
         ok: false,
         status: 'unavailable',
         reasonCode: 'bound_workspace_mismatch',
+        sessionId: candidateId,
+      }
+    }
+  }
+
+  if (binding.workspacePath !== null && binding.workspacePath !== undefined) {
+    const observedPath = String(candidate?.workspace_path ?? '').trim()
+    if (observedPath && observedPath !== binding.workspacePath) {
+      return {
+        ok: false,
+        status: 'unavailable',
+        reasonCode: 'bound_workspace_path_mismatch',
         sessionId: candidateId,
       }
     }
