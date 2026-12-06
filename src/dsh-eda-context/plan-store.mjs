@@ -27,6 +27,25 @@ export function formatPlanSummaryLines(plan) {
   const fpShort = plan.preconditions?.fingerprint_sha256
     ? ` | fp=${String(plan.preconditions.fingerprint_sha256).slice(0, 12)}`
     : ''
+  if (plan.planKind === 'simulation_run' && plan.simConfig) {
+    const sc = plan.simConfig
+    const header = `SIMULATE ADS PID ${plan.adsSessionId} | ${plan.workspace} | ${d} | save_required=NO (runs from live editor netlist)${fpShort}`
+    const analyses = (sc.analysis_controllers || []).length > 0
+      ? sc.analysis_controllers
+        .map((c) => `${c.name} (${c.cell}${c.deactivated ? ', DEACTIVATED' : ''})`)
+        .join(', ')
+      : '(none active)'
+    const outputPolicy = sc.allow_overwrite
+      ? `${sc.dataset_name}.ds (OVERWRITE ALLOWED if exists)`
+      : `${sc.dataset_name}.ds (unique new dataset; no overwrite)`
+    return [
+      header,
+      `  - Analyses: ${analyses}`,
+      `  - Output target: ${outputPolicy}`,
+      `  - Resource limit: timeout=${sc.timeout_seconds}s | netlist_sha256=${String(sc.netlist_sha256).slice(0, 12)} | hierarchy_complete=${sc.input_hierarchy_complete ? 'yes' : 'no'}`,
+      `  - Side effects: writes simulation dataset under bound workspace data/ plus scratch log`,
+    ]
+  }
   const header = `ADS PID ${plan.adsSessionId} | ${plan.workspace} | ${d} | save=${plan.includeSave ? 'YES' : 'NO (unsaved in GUI)'}${fpShort}`
   if (!plan.operations || plan.operations.length === 0) {
     return [header, 'Operation: Save active schematic design to disk']
@@ -39,6 +58,16 @@ export function formatPlanSummaryLines(plan) {
 
 export function formatPlanApprovalPrompt(plan) {
   const lines = formatPlanSummaryLines(plan)
+  if (plan.planKind === 'simulation_run') {
+    const en = `Approve bounded ADS simulation run (${plan.planId})?\n${lines.join('\n')}`
+    const zh =
+      `是否批准执行有界 ADS 仿真运行（${plan.planId}）？\n` +
+      lines.join('\n')
+    return {
+      reason: en,
+      displayReason: { en, zh },
+    }
+  }
   const en = `Approve bounded ADS edit plan (${plan.planId})?\n${lines.join('\n')}`
   const zh =
     `是否批准执行有界 ADS 修改计划（${plan.planId}）？\n` +
@@ -71,7 +100,8 @@ export class EditPlanStore {
 
   #hasExecutingFor(sessionKey, adsSessionId) {
     for (const r of this.#plans.values()) {
-      if (r.status === 'executing' && (r.sessionKey === sessionKey || (adsSessionId && r.adsSessionId === String(adsSessionId)))) {
+      const activeStatus = r.status === 'executing' || r.status === 'running'
+      if (activeStatus && (r.sessionKey === sessionKey || (adsSessionId && r.adsSessionId === String(adsSessionId)))) {
         return r
       }
     }
@@ -82,13 +112,14 @@ export class EditPlanStore {
     if (this.#plans.size <= MAX_RETAINED_PLANS) return
     for (const [id, r] of this.#plans.entries()) {
       if (this.#plans.size <= MAX_RETAINED_PLANS) break
-      if (r.status !== 'pending' && r.status !== 'executing') {
+      if (r.status !== 'pending' && r.status !== 'executing' && r.status !== 'running') {
         this.#plans.delete(id)
       }
     }
   }
 
   mintPlan({
+    planKind = 'edit',
     sessionKey,
     bindingKey = '',
     adsSessionId,
@@ -98,30 +129,46 @@ export class EditPlanStore {
     preconditions,
     operations = [],
     includeSave = false,
+    simConfig = null,
     summary = '',
     ttlMs = this.#defaultTtlMs,
   }) {
     if (!sessionKey) throw new Error('sessionKey is required')
-    if (!Array.isArray(operations)) throw new Error('operations must be an array')
-    if (operations.length > MAX_PLAN_OPERATIONS) {
-      throw new Error(`At most ${MAX_PLAN_OPERATIONS} operations allowed per bounded plan`)
-    }
-    if (operations.length === 0 && !includeSave) {
-      throw new Error('Plan must contain at least one parameter edit or includeSave=true')
+    const normalizedKind = planKind === 'simulation_run' ? 'simulation_run' : 'edit'
+    if (normalizedKind === 'edit') {
+      if (!Array.isArray(operations)) throw new Error('operations must be an array')
+      if (operations.length > MAX_PLAN_OPERATIONS) {
+        throw new Error(`At most ${MAX_PLAN_OPERATIONS} operations allowed per bounded plan`)
+      }
+      if (operations.length === 0 && !includeSave) {
+        throw new Error('Plan must contain at least one parameter edit or includeSave=true')
+      }
+    } else {
+      if (!simConfig?.dataset_name || !simConfig?.netlist_sha256) {
+        throw new Error('Simulation plan requires resolved dataset_name and netlist_sha256')
+      }
     }
     if (!preconditions?.fingerprint_sha256 || !preconditions?.workspace_path_sha256) {
       throw new Error('Plan requires verified state fingerprint and canonical workspace path digest')
     }
     const unresolved = this.#unresolvedBySession.get(sessionKey)
     if (unresolved) {
-      const err = new Error('Session has an unresolved mutation outcome requiring independent read-only reconciliation before minting a new plan')
+      const err = new Error(
+        unresolved.planKind === 'simulation_run'
+          ? 'Session has an unresolved simulation outcome requiring ads_get_simulation_status reconciliation before minting a new plan'
+          : 'Session has an unresolved mutation outcome requiring independent read-only reconciliation before minting a new plan'
+      )
       err.code = 'unresolved_outcome_reconciliation_required'
       throw err
     }
     const executing = this.#hasExecutingFor(sessionKey, adsSessionId)
     if (executing) {
-      const err = new Error('Another approved edit execution is currently in progress')
-      err.code = 'plan_execution_in_progress'
+      const err = new Error(
+        executing.planKind === 'simulation_run'
+          ? 'A simulation run is currently executing for this ADS session'
+          : 'Another approved edit execution is currently in progress'
+      )
+      err.code = executing.planKind === 'simulation_run' ? 'simulation_run_in_progress' : 'plan_execution_in_progress'
       throw err
     }
 
@@ -136,7 +183,7 @@ export class EditPlanStore {
     const effectiveTtlMs = Math.max(1000, Number(ttlMs) || this.#defaultTtlMs)
     const planId = `plan_${crypto.randomUUID()}`
     const frozenOps = Object.freeze(
-      operations.map((op) =>
+      (operations ?? []).map((op) =>
         Object.freeze({
           instance: String(op.instance),
           master: String(op.master ?? ''),
@@ -148,9 +195,26 @@ export class EditPlanStore {
         })
       )
     )
+    const frozenSimConfig = simConfig
+      ? Object.freeze({
+          dataset_name: String(simConfig.dataset_name),
+          allow_overwrite: Boolean(simConfig.allow_overwrite),
+          timeout_seconds: Number(simConfig.timeout_seconds),
+          initial_wait_ms: Number(simConfig.initial_wait_ms ?? 5000),
+          save_required: false,
+          analysis_controllers: Object.freeze(
+            (simConfig.analysis_controllers ?? []).map((c) => Object.freeze({ ...c }))
+          ),
+          netlist_sha256: String(simConfig.netlist_sha256),
+          input_hierarchy_sha256: String(simConfig.input_hierarchy_sha256 ?? ''),
+          input_hierarchy_complete: Boolean(simConfig.input_hierarchy_complete),
+          hierarchy_cells: Object.freeze([...(simConfig.hierarchy_cells ?? [])]),
+        })
+      : null
 
     const record = {
       planId,
+      planKind: normalizedKind,
       sessionKey: String(sessionKey),
       bindingKey: String(bindingKey ?? ''),
       adsSessionId: String(adsSessionId),
@@ -190,11 +254,13 @@ export class EditPlanStore {
       }),
       operations: frozenOps,
       includeSave: Boolean(includeSave),
+      simConfig: frozenSimConfig,
+      runId: null,
       summary: String(summary ?? '').slice(0, 240),
       createdAt: new Date(nowMs).toISOString(),
       expiresAtMs: nowMs + effectiveTtlMs,
       expiresAt: new Date(nowMs + effectiveTtlMs).toISOString(),
-      status: 'pending', // 'pending' | 'executing' | 'applied' | 'rejected' | 'superseded' | 'invalidated' | 'expired' | 'failed_no_change' | 'partial' | 'unknown'
+      status: 'pending', // 'pending' | 'executing' | 'running' | 'applied' | 'completed' | 'failed' | 'cancelled' | 'rejected' | 'superseded' | 'invalidated' | 'expired' | 'failed_no_change' | 'partial' | 'unknown'
       finalizedAt: null,
       outcomeDetails: null,
     }
@@ -238,15 +304,21 @@ export class EditPlanStore {
       return {
         ok: false,
         code: 'unresolved_outcome_reconciliation_required',
-        reason: `EDA Context Bridge gate: session has an unresolved ${unresolved.outcome} outcome (${unresolved.planId}); inspect the schematic via ads_read_active_schematic or ads_read_schematic to reconcile state before another mutation.`,
+        reason:
+          unresolved.planKind === 'simulation_run'
+            ? `EDA Context Bridge gate: session has an unresolved ${unresolved.outcome} simulation outcome (${unresolved.planId}); inspect status via ads_get_simulation_status before another run or mutation.`
+            : `EDA Context Bridge gate: session has an unresolved ${unresolved.outcome} outcome (${unresolved.planId}); inspect the schematic via ads_read_active_schematic or ads_read_schematic to reconcile state before another mutation.`,
       }
     }
     const executing = this.#hasExecutingFor(sessionKey, record.adsSessionId)
     if (executing && executing.planId !== record.planId) {
       return {
         ok: false,
-        code: 'plan_execution_in_progress',
-        reason: 'EDA Context Bridge gate: another approved edit plan is currently executing for this ADS session.',
+        code: executing.planKind === 'simulation_run' ? 'simulation_run_in_progress' : 'plan_execution_in_progress',
+        reason:
+          executing.planKind === 'simulation_run'
+            ? 'EDA Context Bridge gate: an approved simulation run is currently running for this ADS session.'
+            : 'EDA Context Bridge gate: another approved edit plan is currently executing for this ADS session.',
       }
     }
     return { ok: true, plan: record }
@@ -292,21 +364,112 @@ export class EditPlanStore {
     const record = this.#plans.get(planId)
     if (!record) return
     record.status = finalStatus
-    record.finalizedAt = new Date(this.#nowFn()).toISOString()
     record.outcomeDetails = outcomeDetails
+    if (outcomeDetails?.run_id) {
+      record.runId = String(outcomeDetails.run_id)
+    }
+    if (finalStatus !== 'running') {
+      record.finalizedAt = new Date(this.#nowFn()).toISOString()
+    }
     if (finalStatus === 'unknown' || finalStatus === 'partial') {
       this.#unresolvedBySession.set(record.sessionKey, Object.freeze({
         planId: record.planId,
+        planKind: record.planKind,
         outcome: finalStatus,
         adsSessionId: record.adsSessionId,
         workspace: record.workspace,
         design: record.design,
         includeSave: record.includeSave,
         operations: record.operations,
+        simConfig: record.simConfig,
+        runId: record.runId,
         reasonCode: outcomeDetails?.reason_code ?? finalStatus,
         recordedAt: record.finalizedAt,
       }))
     }
+  }
+
+  getActiveSimulationForSession(sessionKey) {
+    for (const r of this.#plans.values()) {
+      if (r.sessionKey === sessionKey && r.planKind === 'simulation_run' && (r.status === 'running' || r.status === 'executing')) {
+        return this.toPublicView(r)
+      }
+    }
+    return null
+  }
+
+  findSimulationPlanByRunId(sessionKey, runId) {
+    const targetRunId = String(runId ?? '').trim()
+    for (const r of this.#plans.values()) {
+      if (r.sessionKey === sessionKey && r.planKind === 'simulation_run' && r.runId === targetRunId) {
+        return r
+      }
+    }
+    return null
+  }
+
+  finalizeSimulationByRunId(sessionKey, runId, finalStatus, outcomeDetails = null) {
+    const record = this.findSimulationPlanByRunId(sessionKey, runId)
+    if (!record) return null
+    record.status = finalStatus
+    record.outcomeDetails = {
+      ...(record.outcomeDetails ?? {}),
+      ...(outcomeDetails ?? {}),
+    }
+    if (finalStatus !== 'running') {
+      record.finalizedAt = new Date(this.#nowFn()).toISOString()
+    }
+    return record
+  }
+
+  reconcileSimulationStatus(sessionKey, statusResult) {
+    const unresolved = this.#unresolvedBySession.get(sessionKey)
+    if (!unresolved || unresolved.planKind !== 'simulation_run') return null
+    const observedStatus = String(statusResult?.status ?? 'unknown')
+    if (observedStatus === 'unknown') return null
+
+    let classification = 'reconciled_simulation_unknown'
+    if (observedStatus === 'completed') classification = 'reconciled_simulation_completed'
+    else if (observedStatus === 'failed') classification = 'reconciled_simulation_failed'
+    else if (observedStatus === 'cancelled') classification = 'reconciled_simulation_cancelled'
+    else if (observedStatus === 'running' || observedStatus === 'started') classification = 'reconciled_simulation_running'
+    else if (observedStatus === 'not_found') classification = 'reconciled_simulation_not_launched'
+
+    const report = Object.freeze({
+      reconciled: true,
+      plan_id: unresolved.planId,
+      plan_kind: 'simulation_run',
+      run_id: statusResult?.run_id ?? unresolved.runId ?? null,
+      prior_outcome: unresolved.outcome,
+      classification,
+      observed_status: observedStatus,
+      dataset_verified: Boolean(statusResult?.dataset_verified),
+      reconciled_at: new Date(this.#nowFn()).toISOString(),
+    })
+
+    this.#unresolvedBySession.delete(sessionKey)
+    this.#reconciledHistory.set(sessionKey, report)
+    const planRecord = this.#plans.get(unresolved.planId)
+    if (planRecord) {
+      if (observedStatus === 'running' || observedStatus === 'started') {
+        planRecord.status = 'running'
+        planRecord.finalizedAt = null
+      } else if (observedStatus === 'not_found') {
+        planRecord.status = 'failed_no_change'
+        planRecord.finalizedAt = report.reconciled_at
+      } else {
+        planRecord.status = observedStatus
+        planRecord.finalizedAt = report.reconciled_at
+      }
+      if (statusResult?.run_id && !planRecord.runId) {
+        planRecord.runId = String(statusResult.run_id)
+      }
+      planRecord.outcomeDetails = {
+        ...(planRecord.outcomeDetails ?? {}),
+        reconciliation: report,
+      }
+    }
+    return report
   }
 
   getUnresolvedOutcome(sessionKey) {
@@ -319,7 +482,7 @@ export class EditPlanStore {
 
   reconcileFromSchematicRead(sessionKey, readResult) {
     const unresolved = this.#unresolvedBySession.get(sessionKey)
-    if (!unresolved) return null
+    if (!unresolved || unresolved.planKind === 'simulation_run') return null
     if (!readResult?.ok || !readResult.design) return null
     if (
       readResult.design.library !== unresolved.design.library ||
@@ -463,12 +626,15 @@ export class EditPlanStore {
   toPublicView(record) {
     return {
       planId: record.planId,
+      planKind: record.planKind,
       adsSessionId: record.adsSessionId,
       workspace: record.workspace,
       design: record.design,
       preconditions: record.preconditions,
       operations: record.operations,
       includeSave: record.includeSave,
+      simConfig: record.simConfig,
+      runId: record.runId,
       summary: record.summary,
       createdAt: record.createdAt,
       expiresAt: record.expiresAt,

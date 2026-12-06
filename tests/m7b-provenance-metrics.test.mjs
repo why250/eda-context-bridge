@@ -832,7 +832,8 @@ test('M7B DSH tool integration: ads_read_dataset parses B2 parameters & forwards
       mcpCaller,
       persistSessionToggles: false,
     })
-    assert.equal(tools.size, 12)
+    assert.ok(tools.has('ads_read_dataset'))
+    assert.ok(tools.size >= 12)
     await preStepHooks[0]({ agent: { id: 'sess-1' }, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
 
     ctrl.getReceiptStoreForSession('sess-1').recordReceipt({

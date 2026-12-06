@@ -11,6 +11,7 @@
 //   `ads_read_active_schematic`, `ads_read_schematic`) and enforces read-only
 //   safety on `tools/pre-execute`.
 
+import crypto from 'node:crypto'
 import {
   createErrorSnapshot,
   formatSnapshotForContext,
@@ -40,7 +41,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit native user approval, revalidates live state/fingerprint, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design. If an approved execution returns outcome "unknown" or "partial", do not retry blindly — first inspect the affected schematic via ads_read_active_schematic or ads_read_schematic to reconcile actual live state.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit native user approval, revalidates live state/fingerprint, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and then call ads_run_approved_simulation with that plan_id so DSH holds execution for separate explicit native user approval; poll long runs or reconcile unknown launch outcomes with ads_get_simulation_status instead of retrying blindly. If an approved execution or simulation returns outcome "unknown" or "partial", do not retry blindly — first inspect via ads_read_active_schematic / ads_read_schematic (for edits) or ads_get_simulation_status (for simulations) to reconcile actual live state.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -64,6 +65,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
   const stdioPool = new ProjectMcpClientPool()
   const sessionStates = new Map()
   const receiptStores = new Map()
+  const recordedSimReceiptRunIds = new Set()
   let activePromptSessionKey = DEFAULT_SESSION_KEY
 
   function getReceiptStoreForSession(sessionKey) {
@@ -78,6 +80,49 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       receiptStores.set(cacheKey, store)
     }
     return store
+  }
+
+  function recordSimulationReceiptIfVerified(sessionKey, simResult) {
+    if (simResult?.status !== 'completed' || !simResult?.dataset_verified || !simResult?.receipt_data) {
+      return null
+    }
+    const runKey = `${sessionKey}::${simResult.run_id ?? simResult.dataset_name}`
+    if (recordedSimReceiptRunIds.has(runKey)) {
+      const existing = getReceiptStoreForSession(sessionKey).findLatestReceipt({
+        datasetName: simResult.receipt_data.dataset_name,
+        workspace: simResult.receipt_data.workspace,
+      })
+      return existing ? { receipt_id: existing.receipt_id, already_recorded: true } : null
+    }
+    const rd = simResult.receipt_data
+    const receipt = getReceiptStoreForSession(sessionKey).recordReceipt({
+      workspace: rd.workspace,
+      workspacePathSha256: rd.workspace_path_sha256,
+      datasetName: rd.dataset_name,
+      datasetIdentity: rd.dataset_identity,
+      inputDesign: rd.input_design,
+      inputFingerprintSha256: rd.input_fingerprint_sha256,
+      inputFingerprintCoverage: rd.input_fingerprint_coverage ?? null,
+      inputHierarchySha256: rd.input_hierarchy_sha256 ?? null,
+      inputHierarchyComplete: Boolean(rd.input_hierarchy_complete),
+      inputHierarchyCells: rd.input_hierarchy_cells ?? [],
+      analysisSummary: rd.analysis_summary ?? [],
+      startedAt: rd.started_at,
+      completedAt: rd.completed_at,
+      runStatus: rd.run_status ?? 'completed',
+      createdBy: rd.created_by ?? 'm7c_simulation_runner',
+    })
+    recordedSimReceiptRunIds.add(runKey)
+    return { receipt_id: receipt.receipt_id, already_recorded: false }
+  }
+
+  function sanitizeSimPublicPayload(simResult, receiptSummary = null) {
+    if (!simResult || typeof simResult !== 'object') return simResult
+    const { receipt_data: _omitted, ...rest } = simResult
+    if (receiptSummary) {
+      return { ...rest, receipt_id: receiptSummary.receipt_id }
+    }
+    return rest
   }
 
   const hasHostGateSupport =
@@ -1300,6 +1345,291 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     })
 
+    const proposeSimulationTool = defineReadTool({
+      name: 'ads_propose_simulation_run',
+      description:
+        'Read-only M7C pre-flight inspection for running ONE bounded ADS simulation on the active schematic testbench: inspects active analysis controllers, generates/hashes the live netlist (save_required=false), mints a unique non-overwriting output dataset by default, enforces resource timeout, and returns a single-use plan_id without launching hpeesofsim.',
+      parameters: {
+        dataset_name: {
+          type: 'string',
+          description: 'Optional dataset stem in workspace data/. Omit to automatically mint a unique new dataset name that preserves existing results.',
+        },
+        allow_overwrite: {
+          type: 'boolean',
+          description: 'Allow overwriting an existing .ds dataset when dataset_name is specified (default false).',
+        },
+        timeout_seconds: {
+          type: 'integer',
+          description: 'Simulation process timeout limit in seconds (5..600, default 60).',
+        },
+        initial_wait_ms: {
+          type: 'integer',
+          description: 'Bounded initial synchronous wait in ms before returning running status (200..10000, default 5000).',
+        },
+        summary: {
+          type: 'string',
+          description: 'Optional short summary describing what this simulation run checks.',
+        },
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, launched: false, reason_code: 'context_capture_disabled' }
+        }
+        if (getEffectiveActionMode(key) !== 'approved-only') {
+          return {
+            ok: false,
+            launched: false,
+            reason_code: 'action_mode_read_only',
+            detail: state.actionEnforceabilityReason,
+          }
+        }
+        const unresolved = planStore.getUnresolvedOutcome(key)
+        if (unresolved) {
+          return {
+            ok: false,
+            launched: false,
+            reason_code: 'unresolved_outcome_reconciliation_required',
+            unresolved_outcome: unresolved,
+          }
+        }
+        const snap = state.turnSnapshot
+        if (!snap || snap.status !== 'connected' || !snap.active_design) {
+          return {
+            ok: false,
+            launched: false,
+            reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
+          }
+        }
+
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, launched: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+
+        const inspected = await resolved.provider.inspectSimulationRunPlan({
+          expectedSessionId: state.boundSessionId ?? null,
+          expectedWorkspace: snap.workspace,
+          library: snap.active_design.library,
+          cell: snap.active_design.cell,
+          view: snap.active_design.view,
+          datasetName: args.dataset_name ?? null,
+          allowOverwrite: Boolean(args.allow_overwrite),
+          timeoutSeconds: args.timeout_seconds ?? 60,
+          initialWaitMs: args.initial_wait_ms ?? 5000,
+          signal: exec?.signal,
+        })
+        if (!inspected.ok) {
+          return { launched: false, ...inspected }
+        }
+
+        try {
+          const plan = planStore.mintPlan({
+            planKind: 'simulation_run',
+            sessionKey: key,
+            bindingKey: resolved.bindingKey,
+            adsSessionId: inspected.session_id,
+            sessionIdentity: inspected.session_identity ?? null,
+            workspace: inspected.workspace,
+            design: inspected.design,
+            preconditions: inspected.preconditions,
+            simConfig: inspected.sim_config,
+            includeSave: false,
+            summary: args.summary ?? 'Run bounded schematic simulation',
+          })
+          return {
+            ok: true,
+            launched: false,
+            status: 'awaiting_approval',
+            plan,
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            launched: false,
+            reason_code: err?.code ?? 'plan_mint_failed',
+            error: String(err?.message ?? err),
+          }
+        }
+      },
+    })
+
+    const runApprovedSimulationTool = defineReadTool({
+      name: 'ads_run_approved_simulation',
+      description:
+        'Execute ONE approved single-use M7C simulation plan_id (from ads_propose_simulation_run) AFTER explicit native DSH approval. Revalidates session/process identity, workspace path digest, active schematic window, canonical state fingerprint, hierarchy digest, live netlist hash, and dataset collision rules before launching hpeesofsim; verifies readable non-empty .ds and records a RunReceiptStore receipt on completion.',
+      parameters: {
+        plan_id: {
+          type: 'string',
+          required: true,
+          description: 'Single-use simulation planId returned by ads_propose_simulation_run.',
+        },
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, outcome: 'failed_no_change', launched: false, reason_code: 'context_capture_disabled' }
+        }
+        if (getEffectiveActionMode(key) !== 'approved-only') {
+          return {
+            ok: false,
+            outcome: 'failed_no_change',
+            launched: false,
+            reason_code: 'action_mode_read_only',
+            detail: state.actionEnforceabilityReason,
+          }
+        }
+
+        const resolved = resolveProviderForSession(key)
+        const currentBindingKey = resolved.ok ? (resolved.bindingKey ?? null) : null
+        const consumed = planStore.consumeForExecution(args.plan_id, key, currentBindingKey)
+        if (!consumed.ok) {
+          return { ok: false, outcome: 'invalidated', launched: false, reason_code: consumed.code, error: consumed.reason }
+        }
+
+        const plan = consumed.plan
+        if (plan.planKind !== 'simulation_run' || !plan.simConfig) {
+          planStore.finalizeExecution(plan.planId, 'invalidated', { reason_code: 'not_a_simulation_plan' })
+          return { ok: false, outcome: 'invalidated', launched: false, reason_code: 'not_a_simulation_plan' }
+        }
+        if (!resolved.ok || !resolved.provider) {
+          planStore.finalizeExecution(plan.planId, 'failed_no_change', { reason_code: resolved.reasonCode ?? 'provider_unavailable' })
+          return { ok: false, outcome: 'failed_no_change', launched: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+
+        const runId = `sim_${crypto.randomUUID()}`
+        let outcome
+        try {
+          outcome = await resolved.provider.runApprovedSimulationPlan({
+            expectedSessionId: plan.adsSessionId,
+            expectedSessionIdentity: plan.sessionIdentity,
+            expectedWorkspace: plan.workspace,
+            library: plan.design.library,
+            cell: plan.design.cell,
+            view: plan.design.view,
+            preconditions: plan.privatePreconditions,
+            simConfig: plan.simConfig,
+            runId,
+            signal: exec?.signal,
+          })
+        } catch (err) {
+          outcome = {
+            ok: false,
+            outcome: 'unknown',
+            status: 'unknown',
+            launched: null,
+            reason_code: 'sim_run_unexpected_error',
+            error: String(err?.message ?? err),
+          }
+        }
+
+        let finalStatus = 'failed_no_change'
+        if (outcome.status === 'completed' && outcome.dataset_verified === true) {
+          finalStatus = 'completed'
+        } else if (outcome.status === 'running') {
+          finalStatus = 'running'
+        } else if (outcome.status === 'cancelled') {
+          finalStatus = 'cancelled'
+        } else if (outcome.status === 'failed') {
+          finalStatus = 'failed'
+        } else if (outcome.outcome === 'unknown' || outcome.status === 'unknown' || outcome.launched === null) {
+          finalStatus = 'unknown'
+        } else if (
+          outcome.outcome === 'invalidated' ||
+          outcome.status === 'invalidated' ||
+          (outcome.reason_code && /changed_since_plan|changed|not_schematic_view|already_exists_before_launch/.test(outcome.reason_code))
+        ) {
+          finalStatus = 'invalidated'
+        } else {
+          finalStatus = 'failed_no_change'
+        }
+
+        const receiptSummary = finalStatus === 'completed'
+          ? recordSimulationReceiptIfVerified(key, outcome)
+          : null
+
+        const cleanedOutcome = sanitizeSimPublicPayload(outcome, receiptSummary)
+        planStore.finalizeExecution(plan.planId, finalStatus, {
+          ...cleanedOutcome,
+          run_id: cleanedOutcome.run_id ?? runId,
+        })
+
+        return {
+          plan_id: plan.planId,
+          run_id: cleanedOutcome.run_id ?? runId,
+          outcome: cleanedOutcome.outcome ?? finalStatus,
+          ...cleanedOutcome,
+        }
+      },
+    })
+
+    const getSimulationStatusTool = defineReadTool({
+      name: 'ads_get_simulation_status',
+      description:
+        'Check status of a launched ADS simulation run (completed, running, failed, cancelled, not_found, or unknown), verify its output .ds readability on completion (recording a provenance receipt), and reconcile uncertain launch outcomes. Pass cancel=true only when explicitly requesting native-approved termination of an active run.',
+      parameters: {
+        run_id: {
+          type: 'string',
+          description: 'Optional simulation run_id from ads_run_approved_simulation (defaults to the active or latest run in the bound workspace).',
+        },
+        cancel: {
+          type: 'boolean',
+          description: 'Set true ONLY to request user-approved termination of an active running simulation (default false).',
+        },
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, status: 'unknown', reason_code: 'context_capture_disabled' }
+        }
+        const wantsCancel = Boolean(args.cancel)
+        if (wantsCancel && getEffectiveActionMode(key) !== 'approved-only') {
+          return {
+            ok: false,
+            status: 'unknown',
+            reason_code: 'action_mode_read_only',
+            detail: state.actionEnforceabilityReason,
+          }
+        }
+
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, status: 'unknown', reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+
+        const expectedWs = state.turnSnapshot?.workspace ?? planStore.getUnresolvedOutcome(key)?.workspace ?? null
+        if (!expectedWs) {
+          return { ok: false, status: 'unknown', reason_code: 'no_bound_workspace_snapshot' }
+        }
+
+        const rawStatus = await resolved.provider.getSimulationRunStatus({
+          expectedSessionId: state.boundSessionId ?? null,
+          expectedWorkspace: expectedWs,
+          runId: args.run_id ?? null,
+          cancel: wantsCancel,
+          signal: exec?.signal,
+        })
+
+        const receiptSummary = rawStatus.status === 'completed'
+          ? recordSimulationReceiptIfVerified(key, rawStatus)
+          : null
+
+        const cleaned = sanitizeSimPublicPayload(rawStatus, receiptSummary)
+
+        let reconciliation = planStore.reconcileSimulationStatus(key, cleaned)
+        if (!reconciliation && cleaned.run_id && (cleaned.status === 'completed' || cleaned.status === 'failed' || cleaned.status === 'cancelled')) {
+          planStore.finalizeSimulationByRunId(key, cleaned.run_id, cleaned.status, cleaned)
+        }
+
+        return reconciliation
+          ? { ...cleaned, reconciliation }
+          : cleaned
+      },
+    })
+
     return [
       statusTool,
       readActiveTool,
@@ -1313,6 +1643,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       proposeEditsTool,
       proposeSaveTool,
       applyApprovedTool,
+      proposeSimulationTool,
+      runApprovedSimulationTool,
+      getSimulationStatusTool,
     ]
   }
 
