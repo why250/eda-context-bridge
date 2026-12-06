@@ -7,7 +7,7 @@ Bring a VS Code / Cursor-like AI collaboration experience to existing EDA softwa
 ## Confirmed product decisions
 
 - **Two independent windows:** DSH Web is the AI conversation client; ADS remains the native engineering editor accessed through the engineer's existing remote GUI/display. No embedded ADS chat window or replacement EDA editor.
-- **Active design first:** the current schematic/layout is the default document. The agent may inspect related cells and views in the bound workspace when the task requires them, without pre-indexing the whole workspace or asking for manual context attachments.
+- **Active design first:** the current schematic/layout/DDS is the default document. The agent may inspect related cells and views in the bound workspace when the task requires them, without pre-indexing the whole workspace or asking for manual context attachments.
 - **Read and propose, then approve and edit:** routine permitted reads need no per-object confirmation. An explicit engineer approval of the proposed changes is required before the agent modifies ADS; after approval, the agent performs the edits directly through the official MCP and verifies them in the existing design. No implicit save.
 
 See [approved editing](docs/approved-editing.md) for the target interaction and enforcement contract.
@@ -21,6 +21,10 @@ See [approved editing](docs/approved-editing.md) for the target interaction and 
 5. Ask the agent to modify the design. Review its proposed changes in DSH, approve them, and watch the agent apply the edits directly in ADS. The agent checks the target before editing and reads back the actual result; saving remains a separate action.
 
 This is the **target experience**, not a claim of implemented or tested features. See [Product vision](docs/product-vision.md) for concrete scenarios and acceptance.
+
+## Next milestone
+
+[M7 — Interactive Design & Simulation Loop](docs/tasks/M7-interactive-design-simulation-loop.md) is **planned, not implemented**. First harden approved execution (M7A); then prove result provenance and precise numerical inspection (M7B), discover and integrate one bounded simulation action (M7C), and validate the complete workflow with a real LLM in DSH Web (M7D). The engineer stays in the native ADS GUI; no autonomous optimizer or batch scheduler is added.
 
 ## First implementation
 

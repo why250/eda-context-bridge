@@ -1,6 +1,6 @@
 # Approved editing — human-in-the-loop action contract
 
-Status: product decision confirmed 2026-12-05; proposed implementation and acceptance, not a verified ADS/DSH capability. M0–M4 remain read-only; M5 is the first agent mutation gate.
+Status: product decision confirmed 2026-12-05. M5 implemented and tested in the documented disposable deployment ([report](reports/M5-approved-action-round-trip.md)); M7A hardening is pending. Do not generalize tested bypass cases into a universal security boundary.
 
 ## Desired experience
 
@@ -44,3 +44,7 @@ Use only a user-approved disposable design, with actual ADS GUI and DSH.
 | Save separately | Not performed until explicitly requested and approved |
 
 Record actual tool schemas, approval lifecycle and enforcement evidence. Distinguish proposals, approvals, execution, verification and save status. None of these tests are considered passed by a documentation example or mock alone.
+
+## M7A hardening gate (planned)
+
+Before any new mutation or simulation action, satisfy [M7A](tasks/M7-interactive-design-simulation-loop.md#m7a--approved-execution-hardening-required-first). Require verified approval at the dispatch/execution boundary for the supported profile, complete relevant target/state preconditions (including save-only plans), explicit handling of unknown execution outcome, and no automatic retry of an action whose execution status is uncertain. A restrictive supported profile is preferable to attempting to classify unrestricted shell/Python code. No universal OS sandbox claim.
