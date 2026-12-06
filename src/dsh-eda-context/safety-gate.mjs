@@ -59,7 +59,24 @@ export const WRITE_PLAN_TOOLS = new Set([
   'ads_propose_schematic_edits',
   'ads_propose_save_design',
   'ads_apply_approved_edits',
+  'ads_propose_simulation_run',
+  'ads_run_approved_simulation',
 ])
+
+const PLAN_EXECUTION_EXPECTED_KIND = new Map([
+  ['ads_apply_approved_edits', 'edit'],
+  ['ads_run_approved_simulation', 'simulation_run'],
+])
+
+function isSimulationCancelCall(exec) {
+  if (exec?.name !== 'ads_get_simulation_status') return false
+  const args = parseExecArgs(exec.arguments)
+  return Boolean(args.cancel)
+}
+
+function isProtectedMutationCall(exec) {
+  return WRITE_PLAN_TOOLS.has(exec?.name) || isSimulationCancelCall(exec)
+}
 
 const SHELL_TOOLS = new Set(['bash', 'pwsh', 'sh', 'cmd', 'local_exec'])
 const SHELL_BYPASS_RE = /(^|[^A-Za-z0-9_.-])(ssh|ads-mcp|hpeesofsim)(\.exe)?(\s|["']|$)/i
@@ -67,7 +84,7 @@ const SHELL_BYPASS_RE = /(^|[^A-Za-z0-9_.-])(ssh|ads-mcp|hpeesofsim)(\.exe)?(\s|
 const DEFAULT_SESSION_KEY = '__default__'
 
 export const RAW_ADS_PYTHON_DENY_REASON =
-  'EDA Context Bridge gate: direct calls to execute_python / start_local_session / connect_session / disconnect_session are denied to prevent unapproved ADS mutations or session drift. Use ads_read_active_schematic / ads_read_active_layout / ads_read_active_dds / ads_read_dds / ads_read_dataset for reads, or ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits.'
+  'EDA Context Bridge gate: direct calls to execute_python / start_local_session / connect_session / disconnect_session are denied to prevent unapproved ADS mutations or session drift. Use ads_read_active_schematic / ads_read_active_layout / ads_read_active_dds / ads_read_dds / ads_read_dataset / ads_get_simulation_status for reads, ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits, or ads_propose_simulation_run -> ads_run_approved_simulation for user-approved simulation runs.'
 
 export const SHELL_ADS_BYPASS_DENY_REASON =
   'EDA Context Bridge gate: invoking ssh, ads-mcp, or ADS batch binaries through a shell tool is denied so all ADS access stays within the session-bound, approval-enforced MCP channel.'
@@ -150,8 +167,8 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
       }
     }
   } else {
-    // Read-only mode: block ADS write/propose tools and keep shell SSH/ADS-MCP guard active.
-    if (WRITE_PLAN_TOOLS.has(exec.name)) {
+    // Read-only mode: block ADS write/propose/simulation tools and keep shell SSH/ADS-MCP guard active.
+    if (isProtectedMutationCall(exec)) {
       return { kind: 'deny', reason: READ_ONLY_ACTION_DENY_REASON }
     }
     if (SHELL_TOOLS.has(exec.name)) {
@@ -164,7 +181,7 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
     }
   }
 
-  if (WRITE_PLAN_TOOLS.has(exec.name)) {
+  if (isProtectedMutationCall(exec)) {
     if (isNestedPtcExecution(exec)) {
       return {
         kind: 'deny',
@@ -179,9 +196,10 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
     }
   }
 
-  if (exec.name === 'ads_apply_approved_edits') {
+  const expectedKind = PLAN_EXECUTION_EXPECTED_KIND.get(exec.name)
+  if (expectedKind) {
     if (!planStore) {
-      return { kind: 'deny', reason: 'EDA Context Bridge gate: plan store unavailable; mutations are disabled.' }
+      return { kind: 'deny', reason: 'EDA Context Bridge gate: plan store unavailable; protected executions are disabled.' }
     }
     const args = parseExecArgs(exec.arguments)
     const sessionKey = sessionKeyFromAgent(exec.agent)
@@ -191,6 +209,15 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
     const check = planStore.getPlanForGate(args.plan_id, sessionKey, currentBindingKey)
     if (!check.ok) {
       return { kind: 'deny', reason: check.reason }
+    }
+    if (check.plan.planKind !== expectedKind) {
+      return {
+        kind: 'deny',
+        reason:
+          expectedKind === 'simulation_run'
+            ? `EDA Context Bridge gate: plan "${check.plan.planId}" is an edit/save plan and cannot be executed via ads_run_approved_simulation.`
+            : `EDA Context Bridge gate: plan "${check.plan.planId}" is a simulation run plan and cannot be executed via ads_apply_approved_edits.`,
+      }
     }
   }
 
@@ -209,7 +236,7 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null, 
   const denied = checkBaseDenials(exec, internalCallIds, planStore, options)
   if (denied) return denied
 
-  if (exec?.name === 'ads_apply_approved_edits') {
+  if (PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name)) {
     const args = parseExecArgs(exec.arguments)
     const sessionKey = sessionKeyFromAgent(exec.agent)
     const currentBindingKey = typeof options.getBindingKey === 'function'
@@ -231,6 +258,22 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null, 
     }
   }
 
+  if (isSimulationCancelCall(exec)) {
+    const args = parseExecArgs(exec.arguments)
+    const runIdLabel = args.run_id ? String(args.run_id) : 'active simulation'
+    const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
+    if (tokenKey && options.askedTokens) {
+      options.askedTokens.add(tokenKey)
+    }
+    const en = `Approve cancelling running ADS simulation (${runIdLabel})?`
+    const zh = `是否批准终止正在运行的 ADS 仿真任务（${runIdLabel}）？`
+    return {
+      kind: 'ask',
+      reason: en,
+      displayReason: { en, zh },
+    }
+  }
+
   return null
 }
 
@@ -244,7 +287,7 @@ export function createMonotonicToolGuard(internalCallIds, planStore = null, opti
     if (denied) {
       return { reason: denied.reason, info: { name: 'EdaGateError', code: 'EDA_GATE_DENIED' } }
     }
-    if (exec?.name === 'ads_apply_approved_edits' && options.askedTokens) {
+    if ((PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name) || isSimulationCancelCall(exec)) && options.askedTokens) {
       const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
       if (!tokenKey || !options.askedTokens.has(tokenKey)) {
         return {
@@ -286,7 +329,7 @@ export function registerSafetyGate(ctx, internalCallIds, planStore = null, optio
     const tokenKey = exec?.token ?? exec?.id ?? exec?.callId ?? null
     if (tokenKey) askedTokens.delete(tokenKey)
 
-    if (exec?.name === 'ads_apply_approved_edits' && planStore && result?.isError) {
+    if (PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name) && planStore && result?.isError) {
       const code = result?.error?.info?.code
       const msg = String(result?.error?.message ?? '')
       const args = parseExecArgs(exec.arguments)

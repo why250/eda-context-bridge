@@ -1,6 +1,6 @@
 # ADS / DSH capability ledger
 
-Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-rc.5` and `0.2.2-rc.5`) verification across M0–M7B ([M0 ADS](reports/M0-ads-live-context.md), [M0 DSH](reports/M0-dsh-seam.md), [M1](reports/M1-ads-provider-context-core.md), [M2/M3](reports/M3-context-panel-and-real-dsh.md), [M4](reports/M4-layout-context-and-inspection.md), [M5](reports/M5-approved-action-round-trip.md), [M6](reports/M6-dds-context-and-inspection.md), [M7A](reports/M7A-approved-execution-hardening.md), [M7B](reports/M7B-result-provenance-and-metrics.md)).
+Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-rc.5` and `0.2.2-rc.5`) verification across M0–M7C ([M0 ADS](reports/M0-ads-live-context.md), [M0 DSH](reports/M0-dsh-seam.md), [M1](reports/M1-ads-provider-context-core.md), [M2/M3](reports/M3-context-panel-and-real-dsh.md), [M4](reports/M4-layout-context-and-inspection.md), [M5](reports/M5-approved-action-round-trip.md), [M6](reports/M6-dds-context-and-inspection.md), [M7A](reports/M7A-approved-execution-hardening.md), [M7B](reports/M7B-result-provenance-and-metrics.md), [M7C](reports/M7C-single-approved-simulation.md)).
 
 | Capability | Status | Evidence / verified API |
 |---|---|---|
@@ -27,7 +27,7 @@ Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-r
 
 ## M7 probes and gates
 
-M7A and M7B are verified within their tested DSH/ADS scopes; M7C–M7D remain **NOT RUN**.
+M7A–M7C are verified within their tested DSH/ADS scopes; M7D remains **NOT RUN**.
 
 | Capability | Status | Evidence required / observed |
 |---|---|---|
@@ -36,5 +36,5 @@ M7A and M7B are verified within their tested DSH/ADS scopes; M7C–M7D remain **
 | Deterministic dispatch and unknown-outcome reconciliation (M7A) | **VERIFIED (fault-injected + live DSH)** | Batch-vs-single `ctx.tools.execute` probe restricted to `list_sessions` with zero post-dispatch fallback; `executing`/`applied`/`rejected`/`invalidated`/`expired`/`failed_no_change`/`partial`/`unknown` outcomes; post-`unknown` mutation lock cleared only by independent read-only schematic reconciliation ([M7A report](reports/M7A-approved-execution-hardening.md)) |
 | Dataset source and input revision association (M7B) | **VERIFIED (live ADS + synthetic harness)** | ADS 2027 `keysight.ads.dataset.Dataset` lacks native design provenance; [`RunReceiptStore`](../src/dsh-eda-context/receipt-store.mjs) + `PY_RESULT_PROVENANCE_HELPER` separate `source_verified`/`source_candidate`/`source_unknown` and `freshness_matched`/`stale`/`unknown` across schematic/hierarchy/dataset changes and per-trace `.dds` dataset refs ([M7B report](reports/M7B-result-provenance-and-metrics.md)) |
 | Exact bounded numerical metrics by sweep condition (M7B) | **VERIFIED (live ADS + synthetic RC LPF)** | `ads_read_dataset` computes full-resolution 1-D AC/SP `peak`/`minimum`/`reference`/`cutoff_crossing`/`freq_lookups` with explicit `already_db` vs `amplitude_20log10` vs `power_10log10`, rejects multi-sweep ambiguity (`ambiguous_sweep_condition`), blocks out-of-domain extrapolation, and enforces `max_file_bytes`/`max_rows` pre-checks ([M7B report](reports/M7B-result-provenance-and-metrics.md)) |
-| Native simulation start, completion, dataset identification | NOT RUN | Installed ADS API documentation and disposable real run |
+| Native simulation start, completion, dataset identification (M7C) | **VERIFIED (live ADS + DSH `0.2.1-rc.5` / `0.2.2-rc.5`)** | `dsn.generate_netlist()` runs from live unsaved memory (`save_required: false`); `CircuitSimulator()` exposes `hpeesof_dir` + `_env` (`os.path.join(self.hpeesof_dir, "bin", "hpeesofsim")`); `ads_propose_simulation_run` -> separate `SIMULATE` approval -> `ads_run_approved_simulation` launches bounded `Popen` in isolated scratch dir with `--dataset-name=<ws>/data/<stem>`, enforces concurrent lock, verifies `exit_code == 0` + readable `.ds` + non-empty `varblock_names`, records `RunReceiptStore` receipt verified live (`source_verified` + `freshness_matched` -> `stale` on unsaved edit), and polls/cancels/reconciles via `ads_get_simulation_status` ([M7C report](reports/M7C-single-approved-simulation.md)) |
 | Real LLM interactive design/simulation loop | NOT RUN | User-authorized model, actual Web interaction and sanitized evidence |

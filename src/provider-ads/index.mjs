@@ -10,6 +10,9 @@ export {
   buildBoundedDatasetReadQuery,
   buildInspectSchematicEditPlanQuery,
   buildApplyApprovedSchematicPlanQuery,
+  buildInspectSimulationRunPlanQuery,
+  buildRunApprovedSimulationQuery,
+  buildGetSimulationStatusQuery,
 } from './queries.mjs'
 export {
   McpTransportError,

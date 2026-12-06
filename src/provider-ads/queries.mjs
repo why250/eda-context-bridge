@@ -3319,3 +3319,932 @@ finally:
 `
 }
 
+const PY_SIMULATION_HELPERS = `
+    _NON_ANALYSIS_SIM_CELLS = {
+        "Options",
+        "DisplayTemplate",
+        "MeasEqn",
+        "NetlistInclude",
+        "VarEqn",
+        "DataSet",
+    }
+
+    def _sim_registry():
+        import sys
+        reg = getattr(sys, "_edactx_sim_runs", None)
+        if not isinstance(reg, dict):
+            reg = {}
+            setattr(sys, "_edactx_sim_runs", reg)
+        return reg
+
+    def _utc_now_iso():
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _safe_dataset_stem(raw_name):
+        if raw_name is None:
+            return None
+        s = str(raw_name).strip()
+        if not s:
+            return None
+        if "/" in s or "\\\\" in s or ".." in s:
+            return None
+        if s.endswith(".ds"):
+            s = s[:-3]
+        if not s or not re.match(r"^[A-Za-z0-9_.-]+$", s):
+            return None
+        return s
+
+    def _mint_unique_dataset_stem(cell_name, data_dir):
+        from datetime import datetime, timezone
+        safe_cell = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(cell_name or "design")).strip("_") or "design"
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        for _ in range(16):
+            suffix = os.urandom(2).hex()
+            cand = f"{safe_cell}__run_{ts}_{suffix}"
+            if not (data_dir / f"{cand}.ds").exists():
+                return cand
+        return None
+
+    def _extract_sim_controllers(dsn):
+        controllers = []
+        active_analyses = []
+        for inst in sorted(list(getattr(dsn, "instances", [])), key=lambda x: str(getattr(x, "name", ""))):
+            lib_n = str(getattr(inst, "library_name", "") or "")
+            cell_n = str(getattr(inst, "cell_name", "") or "")
+            if lib_n != "ads_simulation":
+                continue
+            deactivated = bool(getattr(inst, "is_deactivated", False))
+            params_summary = {}
+            try:
+                for p in list(getattr(inst, "parameters", [])):
+                    pname = str(getattr(p, "name", "") or "")
+                    if not pname:
+                        continue
+                    pval = str(getattr(p, "value", "") or "").strip()
+                    if pval:
+                        params_summary[pname] = pval[:64]
+                    if len(params_summary) >= 8:
+                        break
+            except Exception:
+                pass
+            item = {
+                "name": str(getattr(inst, "name", "")),
+                "cell": cell_n,
+                "deactivated": deactivated,
+                "is_analysis": cell_n not in _NON_ANALYSIS_SIM_CELLS,
+                "params": params_summary,
+            }
+            controllers.append(item)
+            if not deactivated and item["is_analysis"]:
+                active_analyses.append(item)
+        return controllers, active_analyses
+
+    def _read_log_tail(log_path, scrub_prefixes=(), max_lines=12, max_chars=900):
+        try:
+            if not log_path or not Path(log_path).exists():
+                return []
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+            tail = []
+            for ln in lines[-max_lines:]:
+                s = ln
+                for pref in scrub_prefixes:
+                    if pref:
+                        s = s.replace(str(pref), "<PATH>")
+                tail.append(s[:180])
+            text = "\\n".join(tail)
+            if len(text) > max_chars:
+                text = text[-max_chars:]
+                return text.splitlines()
+            return tail
+        except Exception:
+            return []
+
+    def _terminate_run_process(entry):
+        import signal
+        proc = entry.get("proc")
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+        finally:
+            lf = entry.get("log_fh")
+            if lf is not None:
+                try:
+                    lf.close()
+                except Exception:
+                    pass
+                entry["log_fh"] = None
+
+    def _verify_and_finalize_entry(entry, force_recheck=False):
+        from keysight.ads import dataset
+        if entry.get("terminal_payload") is not None and not force_recheck:
+            return entry["terminal_payload"]
+
+        proc = entry.get("proc")
+        rc = proc.poll() if proc is not None else entry.get("exit_code")
+        elapsed_ms = int((time.monotonic() - entry["started_mono"]) * 1000)
+
+        if rc is None:
+            if elapsed_ms >= int(float(entry["timeout_seconds"]) * 1000):
+                entry["timed_out"] = True
+                _terminate_run_process(entry)
+                rc = proc.poll() if proc is not None else -1
+                payload = {
+                    "ok": False,
+                    "status": "failed",
+                    "reason_code": "simulation_timeout_exceeded",
+                    "run_id": entry["run_id"],
+                    "dataset_name": entry["dataset_name"],
+                    "started_at": entry["started_at"],
+                    "completed_at": _utc_now_iso(),
+                    "elapsed_ms": int((time.monotonic() - entry["started_mono"]) * 1000),
+                    "exit_code": rc,
+                    "dataset_verified": False,
+                    "varblock_names": [],
+                    "log_tail": _read_log_tail(entry.get("log_path"), entry.get("scrub_prefixes", ())),
+                }
+                entry["terminal_payload"] = payload
+                return payload
+            return {
+                "ok": True,
+                "status": "running",
+                "run_id": entry["run_id"],
+                "dataset_name": entry["dataset_name"],
+                "started_at": entry["started_at"],
+                "completed_at": None,
+                "elapsed_ms": elapsed_ms,
+                "exit_code": None,
+                "dataset_verified": False,
+                "varblock_names": [],
+                "log_tail": _read_log_tail(entry.get("log_path"), entry.get("scrub_prefixes", ()), max_lines=6),
+            }
+
+        lf = entry.get("log_fh")
+        if lf is not None:
+            try:
+                lf.close()
+            except Exception:
+                pass
+            entry["log_fh"] = None
+
+        entry["exit_code"] = int(rc)
+        scrub = entry.get("scrub_prefixes", ())
+        log_tail = _read_log_tail(entry.get("log_path"), scrub)
+
+        if entry.get("cancelled"):
+            payload = {
+                "ok": False,
+                "status": "cancelled",
+                "reason_code": "simulation_cancelled_by_user",
+                "run_id": entry["run_id"],
+                "dataset_name": entry["dataset_name"],
+                "started_at": entry["started_at"],
+                "completed_at": _utc_now_iso(),
+                "elapsed_ms": elapsed_ms,
+                "exit_code": int(rc),
+                "dataset_verified": False,
+                "varblock_names": [],
+                "log_tail": log_tail,
+            }
+            entry["terminal_payload"] = payload
+            return payload
+
+        if entry.get("timed_out"):
+            payload = {
+                "ok": False,
+                "status": "failed",
+                "reason_code": "simulation_timeout_exceeded",
+                "run_id": entry["run_id"],
+                "dataset_name": entry["dataset_name"],
+                "started_at": entry["started_at"],
+                "completed_at": _utc_now_iso(),
+                "elapsed_ms": elapsed_ms,
+                "exit_code": int(rc),
+                "dataset_verified": False,
+                "varblock_names": [],
+                "log_tail": log_tail,
+            }
+            entry["terminal_payload"] = payload
+            return payload
+
+        if int(rc) != 0:
+            payload = {
+                "ok": False,
+                "status": "failed",
+                "reason_code": "simulator_nonzero_exit",
+                "run_id": entry["run_id"],
+                "dataset_name": entry["dataset_name"],
+                "started_at": entry["started_at"],
+                "completed_at": _utc_now_iso(),
+                "elapsed_ms": elapsed_ms,
+                "exit_code": int(rc),
+                "dataset_verified": False,
+                "varblock_names": [],
+                "log_tail": log_tail,
+            }
+            entry["terminal_payload"] = payload
+            return payload
+
+        target_ds = Path(entry["target_ds_path"])
+        if not target_ds.exists() or int(target_ds.stat().st_size) <= 0:
+            payload = {
+                "ok": False,
+                "status": "failed",
+                "reason_code": "dataset_missing_or_empty_after_exit",
+                "run_id": entry["run_id"],
+                "dataset_name": entry["dataset_name"],
+                "started_at": entry["started_at"],
+                "completed_at": _utc_now_iso(),
+                "elapsed_ms": elapsed_ms,
+                "exit_code": int(rc),
+                "dataset_verified": False,
+                "varblock_names": [],
+                "log_tail": log_tail,
+            }
+            entry["terminal_payload"] = payload
+            return payload
+
+        try:
+            ds_obj = dataset.open(target_ds)
+            blocks = [str(b) for b in getattr(ds_obj, "varblock_names", [])]
+        except Exception as exc:
+            payload = {
+                "ok": False,
+                "status": "failed",
+                "reason_code": "dataset_unreadable_after_exit",
+                "detail": str(exc),
+                "run_id": entry["run_id"],
+                "dataset_name": entry["dataset_name"],
+                "started_at": entry["started_at"],
+                "completed_at": _utc_now_iso(),
+                "elapsed_ms": elapsed_ms,
+                "exit_code": int(rc),
+                "dataset_verified": False,
+                "varblock_names": [],
+                "log_tail": log_tail,
+            }
+            entry["terminal_payload"] = payload
+            return payload
+
+        if len(blocks) == 0:
+            payload = {
+                "ok": False,
+                "status": "failed",
+                "reason_code": "dataset_has_no_varblocks",
+                "run_id": entry["run_id"],
+                "dataset_name": entry["dataset_name"],
+                "started_at": entry["started_at"],
+                "completed_at": _utc_now_iso(),
+                "elapsed_ms": elapsed_ms,
+                "exit_code": int(rc),
+                "dataset_verified": False,
+                "varblock_names": [],
+                "log_tail": log_tail,
+            }
+            entry["terminal_payload"] = payload
+            return payload
+
+        ds_ident = _capture_dataset_file_identity(target_ds)
+        completed_at = _utc_now_iso()
+        payload = {
+            "ok": True,
+            "status": "completed",
+            "reason_code": "simulation_completed_and_dataset_verified",
+            "run_id": entry["run_id"],
+            "workspace": entry["workspace"],
+            "workspace_path_sha256": entry["workspace_path_sha256"],
+            "design": entry["design"],
+            "dataset_name": entry["dataset_name"],
+            "dataset_identity": ds_ident,
+            "dataset_verified": True,
+            "varblock_names": blocks,
+            "started_at": entry["started_at"],
+            "completed_at": completed_at,
+            "elapsed_ms": elapsed_ms,
+            "exit_code": int(rc),
+            "log_tail": log_tail,
+            "receipt_data": {
+                "workspace": entry["workspace"],
+                "workspace_path_sha256": entry["workspace_path_sha256"],
+                "dataset_name": entry["dataset_name"],
+                "dataset_identity": ds_ident,
+                "input_design": entry["design"],
+                "input_fingerprint_sha256": entry["input_fingerprint_sha256"],
+                "input_fingerprint_coverage": entry["input_fingerprint_coverage"],
+                "input_hierarchy_sha256": entry["input_hierarchy_sha256"],
+                "input_hierarchy_complete": entry["input_hierarchy_complete"],
+                "input_hierarchy_cells": entry["hierarchy_cells"],
+                "analysis_summary": entry["analysis_summary"],
+                "started_at": entry["started_at"],
+                "completed_at": completed_at,
+                "run_status": "completed",
+                "created_by": "m7c_simulation_runner",
+            },
+        }
+        entry["terminal_payload"] = payload
+        return payload
+
+    def _resolve_simulator_bin_and_env(data_dir=None):
+        from keysight.edatoolbox import ads as _edatb_ads
+        sim_obj = _edatb_ads.CircuitSimulator()
+        if getattr(sim_obj, "hpeesofsim_path", None):
+            sim_bin = Path(str(sim_obj.hpeesofsim_path))
+        elif getattr(sim_obj, "hpeesof_dir", None):
+            sim_bin = Path(str(sim_obj.hpeesof_dir)) / "bin" / "hpeesofsim"
+        else:
+            raise RuntimeError("CircuitSimulator missing hpeesof_dir")
+        sim_env = dict(getattr(sim_obj, "_env", os.environ))
+        if data_dir is not None:
+            sim_env.setdefault("DE_SIM_FILE_PATH", str(data_dir).replace("\\\\", "/"))
+        return sim_bin, sim_env
+
+    def _active_sim_run_in_workspace(ws_name):
+        reg = _sim_registry()
+        for r_id, ent in reg.items():
+            if ent.get("workspace") != ws_name:
+                continue
+            proc = ent.get("proc")
+            if proc is not None and proc.poll() is None:
+                return ent
+        return None
+`
+
+/**
+ * Inspect the active schematic testbench in ADS 2027 GUI to build a bounded
+ * simulation preview plan (M7C). Performs ZERO mutations and launches NO simulation.
+ */
+export function buildInspectSimulationRunPlanQuery({
+  expectedWorkspace,
+  library,
+  cell,
+  view = 'schematic',
+  datasetName = null,
+  allowOverwrite = false,
+  timeoutSeconds = 60,
+  initialWaitMs = 5000,
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: String(expectedWorkspace),
+    library: String(library),
+    cell: String(cell),
+    view: String(view),
+    dataset_name: datasetName !== null && datasetName !== undefined && String(datasetName).trim() !== ''
+      ? String(datasetName).trim()
+      : null,
+    allow_overwrite: Boolean(allowOverwrite),
+    timeout_seconds: Math.max(5, Math.min(600, Number(timeoutSeconds) || 60)),
+    initial_wait_ms: Math.max(200, Math.min(10000, Number(initialWaitMs) || 5000)),
+  })
+
+  return `def _edactx_m7c_inspect():
+    import hashlib
+    import json
+    import os
+    import re
+    import socket
+    import time
+    from pathlib import Path
+    from keysight.ads.de import app
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
+${PY_RESULT_PROVENANCE_HELPER}
+${PY_SIMULATION_HELPERS}
+
+    if not bool(de.is_pde_app()):
+        _emit({"ok": False, "reason_code": "not_gui_app_mode"})
+        return
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_path = Path(str(ws.path))
+    ident = _capture_identity(ws)
+    ws_name = ident["workspace_name"]
+    if ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+
+    active_ent = _active_sim_run_in_workspace(ws_name)
+    if active_ent is not None:
+        _emit({
+            "ok": False,
+            "reason_code": "simulation_run_in_progress",
+            "active_run_id": active_ent["run_id"],
+            "active_dataset_name": active_ent["dataset_name"],
+        })
+        return
+
+    win = app.current_window()
+    if win is None or not bool(win.is_valid()) or not bool(app.is_design_window(win)):
+        _emit({"ok": False, "reason_code": "active_window_not_design"})
+        return
+
+    dsn = app.get_design_in_uu_from_window(win)
+    if (dsn.lib_name != cfg["library"] or dsn.cell_name != cfg["cell"] or dsn.view_name != cfg["view"]):
+        _emit({
+            "ok": False,
+            "reason_code": "active_design_changed",
+            "observed_design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+        })
+        return
+
+    if not bool(dsn.is_schematic):
+        _emit({"ok": False, "reason_code": "not_schematic_view"})
+        return
+
+    controllers, active_analyses = _extract_sim_controllers(dsn)
+    if len(active_analyses) == 0:
+        _emit({
+            "ok": False,
+            "reason_code": "no_active_analysis_controller",
+            "controllers": controllers,
+        })
+        return
+
+    try:
+        sim_bin, _sim_env = _resolve_simulator_bin_and_env()
+        if not sim_bin.exists():
+            _emit({"ok": False, "reason_code": "simulator_binary_missing"})
+            return
+    except Exception as exc:
+        _emit({"ok": False, "reason_code": "simulator_unavailable", "detail": str(exc)})
+        return
+
+    modified = bool(ael.call.db_design_is_modified(dsn))
+    fp = _compute_schematic_fingerprint(dsn, modified)
+    if not fp.get("ok"):
+        _emit({
+            "ok": False,
+            "reason_code": fp.get("reason_code", "state_fingerprint_incomplete"),
+            "detail": fp.get("detail", ""),
+        })
+        return
+
+    hier = _compute_hierarchy_fingerprint(dsn)
+
+    try:
+        netlist_text = str(dsn.generate_netlist() or "")
+    except Exception as exc:
+        _emit({"ok": False, "reason_code": "netlist_generation_failed", "detail": str(exc)})
+        return
+    if not netlist_text.strip():
+        _emit({"ok": False, "reason_code": "empty_netlist_generated"})
+        return
+    netlist_sha256 = hashlib.sha256(netlist_text.encode("utf-8")).hexdigest()
+
+    data_dir = (ws_path / "data").resolve()
+    try:
+        data_dir.relative_to(ws_path.resolve())
+    except Exception:
+        _emit({"ok": False, "reason_code": "dataset_dir_outside_workspace"})
+        return
+
+    if cfg["dataset_name"] is not None:
+        ds_stem = _safe_dataset_stem(cfg["dataset_name"])
+        if not ds_stem:
+            _emit({"ok": False, "reason_code": "invalid_dataset_name"})
+            return
+        target_ds = (data_dir / f"{ds_stem}.ds").resolve()
+        try:
+            target_ds.relative_to(data_dir)
+        except Exception:
+            _emit({"ok": False, "reason_code": "dataset_outside_bound_workspace"})
+            return
+        if target_ds.exists() and not bool(cfg["allow_overwrite"]):
+            _emit({
+                "ok": False,
+                "reason_code": "dataset_already_exists_use_unique_or_allow_overwrite",
+                "dataset_name": ds_stem,
+            })
+            return
+    else:
+        ds_stem = _mint_unique_dataset_stem(str(dsn.cell_name), data_dir)
+        if not ds_stem:
+            _emit({"ok": False, "reason_code": "failed_to_mint_unique_dataset_name"})
+            return
+
+    _emit({
+        "ok": True,
+        "workspace": ws_name,
+        "workspace_path_sha256": ident["workspace_path_sha256"],
+        "process_pid": ident["process_pid"],
+        "process_host": ident["process_host"],
+        "design": {
+            "library": str(dsn.lib_name),
+            "cell": str(dsn.cell_name),
+            "view": str(dsn.view_name),
+        },
+        "preconditions": {
+            "instance_count": fp["instance_count"],
+            "net_count": fp["net_count"],
+            "modified_before": modified,
+            "fingerprint_sha256": fp["fingerprint_sha256"],
+            "fingerprint_coverage": fp["coverage"],
+            "workspace_path_sha256": ident["workspace_path_sha256"],
+            "process_pid": ident["process_pid"],
+            "process_host": ident["process_host"],
+            "target_identities": {},
+        },
+        "sim_config": {
+            "dataset_name": ds_stem,
+            "allow_overwrite": bool(cfg["allow_overwrite"]),
+            "timeout_seconds": int(cfg["timeout_seconds"]),
+            "initial_wait_ms": int(cfg["initial_wait_ms"]),
+            "save_required": False,
+            "analysis_controllers": controllers,
+            "netlist_sha256": netlist_sha256,
+            "netlist_line_count": len(netlist_text.splitlines()),
+            "input_hierarchy_sha256": hier["hierarchy_sha256"],
+            "input_hierarchy_complete": bool(hier["hierarchy_complete"]),
+            "hierarchy_cells": [
+                {"library": c["library"], "cell": c["cell"], "view": c["view"]}
+                for c in hier["children"]
+            ],
+        },
+    })
+
+try:
+    _edactx_m7c_inspect()
+finally:
+    del _edactx_m7c_inspect
+`
+}
+
+/**
+ * Revalidate all preconditions and launch one bounded ADS `hpeesofsim` run
+ * against live editor netlist (without saving the schematic).
+ */
+export function buildRunApprovedSimulationQuery({
+  expectedWorkspace,
+  library,
+  cell,
+  view = 'schematic',
+  preconditions,
+  simConfig,
+  runId,
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: String(expectedWorkspace),
+    library: String(library),
+    cell: String(cell),
+    view: String(view),
+    preconditions: {
+      fingerprint_sha256: String(preconditions.fingerprint_sha256),
+      workspace_path_sha256: String(preconditions.workspace_path_sha256),
+      process_pid: preconditions.process_pid !== undefined && preconditions.process_pid !== null
+        ? Number(preconditions.process_pid)
+        : null,
+    },
+    sim_config: {
+      dataset_name: String(simConfig.dataset_name),
+      allow_overwrite: Boolean(simConfig.allow_overwrite),
+      timeout_seconds: Math.max(5, Math.min(600, Number(simConfig.timeout_seconds) || 60)),
+      initial_wait_ms: Math.max(200, Math.min(10000, Number(simConfig.initial_wait_ms) || 5000)),
+      netlist_sha256: String(simConfig.netlist_sha256),
+      input_hierarchy_sha256: String(simConfig.input_hierarchy_sha256 ?? ''),
+      input_hierarchy_complete: Boolean(simConfig.input_hierarchy_complete),
+      hierarchy_cells: Array.isArray(simConfig.hierarchy_cells) ? simConfig.hierarchy_cells : [],
+      analysis_controllers: Array.isArray(simConfig.analysis_controllers) ? simConfig.analysis_controllers : [],
+    },
+    run_id: String(runId),
+  })
+
+  return `def _edactx_m7c_run():
+    import hashlib
+    import json
+    import os
+    import re
+    import socket
+    import subprocess
+    import tempfile
+    import time
+    from pathlib import Path
+    from keysight.ads.de import app
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
+${PY_RESULT_PROVENANCE_HELPER}
+${PY_SIMULATION_HELPERS}
+
+    if not bool(de.is_pde_app()):
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "not_gui_app_mode"})
+        return
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_path = Path(str(ws.path))
+    ident = _capture_identity(ws)
+    ws_name = ident["workspace_name"]
+    if ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "status": "invalidated", "launched": False, "reason_code": "bound_workspace_mismatch"})
+        return
+    if ident["workspace_path_sha256"] != cfg["preconditions"]["workspace_path_sha256"]:
+        _emit({"ok": False, "status": "invalidated", "launched": False, "reason_code": "workspace_identity_changed"})
+        return
+    exp_pid = cfg["preconditions"].get("process_pid")
+    if exp_pid is not None and int(ident["process_pid"]) != int(exp_pid):
+        _emit({"ok": False, "status": "invalidated", "launched": False, "reason_code": "ads_process_pid_changed"})
+        return
+
+    active_ent = _active_sim_run_in_workspace(ws_name)
+    if active_ent is not None:
+        _emit({
+            "ok": False,
+            "status": "failed_no_launch",
+            "launched": False,
+            "reason_code": "simulation_run_in_progress",
+            "active_run_id": active_ent["run_id"],
+        })
+        return
+
+    win = app.current_window()
+    if win is None or not bool(win.is_valid()) or not bool(app.is_design_window(win)):
+        _emit({"ok": False, "status": "invalidated", "launched": False, "reason_code": "active_window_not_design"})
+        return
+
+    dsn = app.get_design_in_uu_from_window(win)
+    if (dsn.lib_name != cfg["library"] or dsn.cell_name != cfg["cell"] or dsn.view_name != cfg["view"]):
+        _emit({"ok": False, "status": "invalidated", "launched": False, "reason_code": "active_design_changed"})
+        return
+    if not bool(dsn.is_schematic):
+        _emit({"ok": False, "status": "invalidated", "launched": False, "reason_code": "not_schematic_view"})
+        return
+
+    modified = bool(ael.call.db_design_is_modified(dsn))
+    fp = _compute_schematic_fingerprint(dsn, modified)
+    if not fp.get("ok"):
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": fp.get("reason_code", "state_fingerprint_incomplete")})
+        return
+    if fp["fingerprint_sha256"] != cfg["preconditions"]["fingerprint_sha256"]:
+        _emit({
+            "ok": False,
+            "status": "invalidated",
+            "launched": False,
+            "reason_code": "state_fingerprint_changed_since_plan",
+            "observed_fingerprint_sha256": fp["fingerprint_sha256"],
+        })
+        return
+
+    hier = _compute_hierarchy_fingerprint(dsn)
+    exp_hier = cfg["sim_config"].get("input_hierarchy_sha256")
+    if exp_hier and hier["hierarchy_sha256"] != exp_hier:
+        _emit({
+            "ok": False,
+            "status": "invalidated",
+            "launched": False,
+            "reason_code": "hierarchy_changed_since_plan",
+        })
+        return
+
+    try:
+        netlist_text = str(dsn.generate_netlist() or "")
+    except Exception as exc:
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "netlist_generation_failed", "detail": str(exc)})
+        return
+    netlist_sha256 = hashlib.sha256(netlist_text.encode("utf-8")).hexdigest()
+    if netlist_sha256 != cfg["sim_config"]["netlist_sha256"]:
+        _emit({
+            "ok": False,
+            "status": "invalidated",
+            "launched": False,
+            "reason_code": "netlist_changed_since_plan",
+        })
+        return
+
+    ds_stem = _safe_dataset_stem(cfg["sim_config"]["dataset_name"])
+    if not ds_stem:
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "invalid_dataset_name"})
+        return
+
+    data_dir = (ws_path / "data").resolve()
+    try:
+        data_dir.relative_to(ws_path.resolve())
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "dataset_dir_unavailable", "detail": str(exc)})
+        return
+
+    target_ds = (data_dir / f"{ds_stem}.ds").resolve()
+    try:
+        target_ds.relative_to(data_dir)
+    except Exception:
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "dataset_outside_bound_workspace"})
+        return
+
+    if target_ds.exists() and not bool(cfg["sim_config"]["allow_overwrite"]):
+        _emit({
+            "ok": False,
+            "status": "invalidated",
+            "launched": False,
+            "reason_code": "dataset_already_exists_before_launch",
+            "dataset_name": ds_stem,
+        })
+        return
+
+    try:
+        sim_bin, sim_env = _resolve_simulator_bin_and_env(data_dir=data_dir)
+        if not sim_bin.exists():
+            _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "simulator_binary_missing"})
+            return
+    except Exception as exc:
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "simulator_unavailable", "detail": str(exc)})
+        return
+
+    run_id = cfg["run_id"]
+    run_work = Path(tempfile.mkdtemp(prefix=f"edactx_sim_{run_id[:12]}_"))
+    ckt_path = run_work / "input.ckt"
+    log_path = run_work / "hpeesofsim.log"
+    with open(ckt_path, "w", encoding="utf-8") as ckt_fh:
+        ckt_fh.write(netlist_text)
+        if not netlist_text.endswith("\\n"):
+            ckt_fh.write("\\n")
+
+    ds_arg = str(data_dir / ds_stem)
+    cmd = [str(sim_bin), str(ckt_path), f"--dataset-name={ds_arg}"]
+    log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+    started_at = _utc_now_iso()
+    started_mono = time.monotonic()
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(run_work),
+            env=sim_env,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        try:
+            log_fh.close()
+        except Exception:
+            pass
+        _emit({"ok": False, "status": "failed_no_launch", "launched": False, "reason_code": "simulator_launch_failed", "detail": str(exc)})
+        return
+
+    entry = {
+        "run_id": run_id,
+        "proc": proc,
+        "log_fh": log_fh,
+        "started_at": started_at,
+        "started_mono": started_mono,
+        "timeout_seconds": int(cfg["sim_config"]["timeout_seconds"]),
+        "workspace": ws_name,
+        "workspace_path_sha256": ident["workspace_path_sha256"],
+        "design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+        "target_ds_path": str(target_ds),
+        "dataset_name": ds_stem,
+        "run_work": str(run_work),
+        "log_path": str(log_path),
+        "scrub_prefixes": (str(ws_path), str(run_work), str(ws_path.parent)),
+        "input_fingerprint_sha256": fp["fingerprint_sha256"],
+        "input_fingerprint_coverage": fp["coverage"],
+        "input_hierarchy_sha256": hier["hierarchy_sha256"],
+        "input_hierarchy_complete": bool(hier["hierarchy_complete"]),
+        "hierarchy_cells": [
+            {"library": c["library"], "cell": c["cell"], "view": c["view"]}
+            for c in hier["children"]
+        ],
+        "netlist_sha256": netlist_sha256,
+        "analysis_summary": cfg["sim_config"].get("analysis_controllers", []),
+        "cancelled": False,
+        "timed_out": False,
+        "exit_code": None,
+        "terminal_payload": None,
+    }
+    _sim_registry()[run_id] = entry
+
+    wait_sec = float(cfg["sim_config"]["initial_wait_ms"]) / 1000.0
+    deadline = started_mono + wait_sec
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    res = _verify_and_finalize_entry(entry)
+    res["launched"] = True
+    _emit(res)
+
+try:
+    _edactx_m7c_run()
+finally:
+    del _edactx_m7c_run
+`
+}
+
+/**
+ * Inspect status (or perform gated cancellation) of a simulation run tracked in
+ * the bound ADS GUI Python session (M7C).
+ */
+export function buildGetSimulationStatusQuery({
+  expectedWorkspace,
+  runId = null,
+  cancel = false,
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: String(expectedWorkspace),
+    run_id: runId !== null && runId !== undefined && String(runId).trim() !== ''
+      ? String(runId).trim()
+      : null,
+    cancel: Boolean(cancel),
+  })
+
+  return `def _edactx_m7c_status():
+    import hashlib
+    import json
+    import os
+    import re
+    import socket
+    import time
+    from pathlib import Path
+    from keysight.ads.de import app
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+${PY_SCHEMATIC_STATE_FINGERPRINT_HELPER}
+${PY_RESULT_PROVENANCE_HELPER}
+${PY_SIMULATION_HELPERS}
+
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "status": "unknown", "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_name = str(ws.path.name)
+    if ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "status": "unknown", "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+
+    reg = _sim_registry()
+    entry = None
+    if cfg["run_id"] is not None:
+        cand = reg.get(cfg["run_id"])
+        if cand is not None and cand.get("workspace") == ws_name:
+            entry = cand
+    else:
+        ws_entries = [e for e in reg.values() if e.get("workspace") == ws_name]
+        if ws_entries:
+            entry = ws_entries[-1]
+
+    if entry is None:
+        _emit({"ok": True, "status": "not_found", "run_id": cfg["run_id"]})
+        return
+
+    if bool(cfg["cancel"]):
+        proc = entry.get("proc")
+        if proc is not None and proc.poll() is None:
+            entry["cancelled"] = True
+            _terminate_run_process(entry)
+            payload = _verify_and_finalize_entry(entry, force_recheck=True)
+            payload["cancel_applied"] = True
+            _emit(payload)
+            return
+        payload = _verify_and_finalize_entry(entry)
+        payload["cancel_applied"] = False
+        _emit(payload)
+        return
+
+    payload = _verify_and_finalize_entry(entry)
+    _emit(payload)
+
+try:
+    _edactx_m7c_status()
+finally:
+    del _edactx_m7c_status
+`
+}
+
+
