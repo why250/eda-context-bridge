@@ -1,6 +1,6 @@
 # Agent instructions
 
-Read README.md, docs/product-vision.md, docs/architecture.md and docs/roadmap.md before implementing. M0–M6 have recorded acceptance reports. The next task is [M7](docs/tasks/M7-interactive-design-simulation-loop.md); start with M7A before enabling new agent actions.
+Read README.md, docs/product-vision.md, docs/architecture.md and docs/roadmap.md before implementing. M0–M7D have recorded acceptance reports in `docs/reports/` ([M7 contract](docs/tasks/M7-interactive-design-simulation-loop.md)). Next extensions belong to post-M7 Later Work in `docs/roadmap.md`.
 
 ## Non-negotiable boundaries
 

@@ -35,6 +35,8 @@
     - id: eda-context
       name: '<REPO_ROOT>/src/dsh-eda-context/index.mjs'
       config:
+        # Optional if DSH is started from a non-repo workspace (such as DSH default-workspace):
+        # workspaceRoot: '<REPO_ROOT>'
         serverName: '<ADS_SERVER>'
         sessionId: '<ADS_PID>'
         actionMode: 'approved-only'

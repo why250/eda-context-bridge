@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: M0–M7C verified within their recorded test scopes (2026-12-06); M7D (real LLM interactive testing in DSH Web) planned. Real LLM reasoning and full interactive simulation-loop acceptance remain separate from loopback tool-chain evidence. [Product vision](product-vision.md) defines target UX.
+Status: **M0–M7D verified within their recorded test scopes (2026-12-06).** [Product vision](product-vision.md) defines target UX; future multi-analysis/Virtuoso/optimization extensions belong to post-M7 Later Work.
 
 | Milestone | Deliverable | Exit gate |
 |---|---|---|
@@ -15,7 +15,7 @@ Status: M0–M7C verified within their recorded test scopes (2026-12-06); M7D (r
 | M7A | Approved execution hardening (**DONE**: [M7A report](reports/M7A-approved-execution-hardening.md)) | Verify plan-bound approval, design identity/state fingerprints, restricted tool surface, safe dispatch and uncertain-outcome reconciliation; no new write routes before this gate. |
 | M7B | Result provenance and precise metrics (**DONE**: [M7B report](reports/M7B-result-provenance-and-metrics.md)) | Distinguish verified source vs candidate and matched vs stale/unknown data; bounded deterministic frequency/metric queries on a known fixture. |
 | M7C | Single approved simulation action (**DONE**: [M7C report](reports/M7C-single-approved-simulation.md)) | Discover supported native APIs, then prove one explicit approved run on a disposable schematic with identifiable completion and dataset receipt; manual fallback is not a pass. |
-| M7D | Real user workflow and productization (**NEXT**) | Real model in DSH Web, original and modified circuit/results comparison, separate evidence and inference, documented install and resource/privacy limits. |
+| M7D | Real user workflow and productization (**DONE**: [M7D report](reports/M7D-real-world-ux-productization.md)) | Real model in DSH Web, original and modified circuit/results comparison, separate evidence and inference, documented install and resource/privacy limits. |
 
 See [M7 task contract](tasks/M7-interactive-design-simulation-loop.md) for sequencing, acceptance matrix and non-goals.
 

@@ -333,6 +333,28 @@ window.__ModuleLoader__.load({
                 : `Plan ${state.unresolvedOutcome.planId.slice(0, 13)}… (${state.unresolvedOutcome.reasonCode}) requires read-only schematic inspection before further edits.`
             )
           ),
+        state?.activeSimulation &&
+          h(
+            'div',
+            {
+              style: {
+                padding: '8px',
+                borderRadius: '6px',
+                border: '1px solid rgba(237,108,2,0.55)',
+                background: 'rgba(237,108,2,0.08)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+                fontSize: '12px',
+              },
+            },
+            h('strong', null, `Running Simulation (${String(state.activeSimulation.runId || '').slice(0, 14)}…)`),
+            h(
+              'div',
+              null,
+              `Output: ${state.activeSimulation.simConfig?.dataset_name}.ds | Timeout: ${state.activeSimulation.simConfig?.timeout_seconds}s`
+            )
+          ),
         state?.pendingPlan &&
           h(
             'div',
