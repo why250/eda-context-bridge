@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: M0–M4 verified (2026-12-05); M5 planned. [Product vision](product-vision.md) defines target UX.
+Status: M0–M5 verified (2026-12-06). [Product vision](product-vision.md) defines target UX.
 
 | Milestone | Deliverable | Exit gate |
 |---|---|---|
@@ -9,7 +9,7 @@ Status: M0–M4 verified (2026-12-05); M5 planned. [Product vision](product-visi
 | M2 | DSH plugin, capture on user submit (**DONE**: [M2 report](reports/M2-dsh-plugin.md), [real-DSH verification](reports/M3-context-panel-and-real-dsh.md); cloud LLM qualitative run left user-triggered for privacy) | With no selection, ask "Explain this circuit"; agent identifies the active schematic and reads actual connectivity/parameters as needed, then switch designs and repeat without rebinding. Follow a referenced child cell on demand without whole-workspace indexing or changing the active context. |
 | M3 | Context panel, per-session enable toggle (**DONE**: [M3 report](reports/M3-context-panel-and-real-dsh.md)) | Compact current-view indicator matches injected snapshot, no session crossover or stale context |
 | M4 | Layout context and inspection (**DONE**: [M4 report](reports/M4-layout-context-and-inspection.md)) | Open/switch to layout without selection, identify actual active layout and read bounded native layout data; explicitly gated by capability evidence |
-| M5 | Approved action round trip | On disposable design only, verified enforcement for every enabled mutation route, preview exact target/change, explicit approval, revalidate and modify through official MCP, read back GUI result; rejection/stale-state/bypass tests pass. See [editing contract](approved-editing.md). |
+| M5 | Approved action round trip (**DONE**: [M5 report](reports/M5-approved-action-round-trip.md)) | On disposable design only, verified enforcement for every enabled mutation route, preview exact target/change, explicit approval, revalidate and modify through official MCP, read back GUI result; rejection/stale-state/bypass tests pass. See [editing contract](approved-editing.md). |
 
 Optional selected-object context can be added with M1/M2 if supported, but is not a prerequisite for design-level awareness. M0 is intentionally read-only. If active-editor identity or design-content access is inaccessible, document evidence and review a narrow in-process ADS provider before implementing one. Layout support is not claimed by schematic acceptance. DDS focus, continuous polling, Virtuoso, topology libraries and autonomous design orchestration are future work.
 

@@ -617,3 +617,345 @@ finally:
     del _edactx_l1_layout
 `
 }
+
+/**
+ * Build a strictly read-only precondition & current-value inspection query for
+ * minting a bounded M5 schematic edit or save plan against the live active
+ * schematic window. Performs ZERO mutations.
+ */
+export function buildInspectSchematicEditPlanQuery({
+  expectedWorkspace,
+  library,
+  cell,
+  view = 'schematic',
+  operations = [],
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: String(expectedWorkspace),
+    library: String(library),
+    cell: String(cell),
+    view: String(view),
+    operations: operations.map((op) => ({
+      instance: String(op.instance),
+      parameter: String(op.parameter),
+      proposed_value: String(op.proposed_value),
+      kind: op.kind === 'var' ? 'var' : 'param',
+    })),
+  })
+
+  return `def _edactx_m5_inspect():
+    import json
+    from keysight.ads.de import app
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":")))
+
+    if not bool(de.is_pde_app()):
+        _emit({"ok": False, "reason_code": "not_gui_app_mode"})
+        return
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_name = str(ws.path.name)
+    if ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+
+    win = app.current_window()
+    if win is None or not bool(win.is_valid()) or not bool(app.is_design_window(win)):
+        _emit({"ok": False, "reason_code": "active_window_not_design"})
+        return
+
+    dsn = app.get_design_in_uu_from_window(win)
+    if (dsn.lib_name != cfg["library"] or dsn.cell_name != cfg["cell"] or dsn.view_name != cfg["view"]):
+        _emit({
+            "ok": False,
+            "reason_code": "active_design_changed",
+            "observed_design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+        })
+        return
+
+    if not bool(dsn.is_schematic):
+        _emit({"ok": False, "reason_code": "not_schematic_view"})
+        return
+
+    if bool(de.library_is_read_only(dsn.lib_name)):
+        _emit({"ok": False, "reason_code": "library_is_read_only"})
+        return
+
+    resolved_ops = []
+    for op in cfg["operations"]:
+        inst = dsn.find_instance(op["instance"])
+        if inst is None:
+            _emit({"ok": False, "reason_code": "instance_not_found", "instance": op["instance"]})
+            return
+        pname = op["parameter"]
+        if op["kind"] == "var" or bool(getattr(inst, "is_var_instance", False)):
+            if not bool(getattr(inst, "is_var_instance", False)):
+                _emit({"ok": False, "reason_code": "not_var_instance", "instance": op["instance"]})
+                return
+            if pname not in inst.vars:
+                _emit({"ok": False, "reason_code": "var_not_found", "instance": op["instance"], "parameter": pname})
+                return
+            cur_val = str(inst.vars[pname])
+            cur_disp = cur_val
+            eff_kind = "var"
+        else:
+            param_obj = inst.parameters.find(pname) if hasattr(inst.parameters, "find") else (inst.parameters[pname] if pname in inst.parameters.keys() else None)
+            if param_obj is None:
+                _emit({"ok": False, "reason_code": "parameter_not_found", "instance": op["instance"], "parameter": pname})
+                return
+            cur_val = str(param_obj.value)
+            cur_disp = str(getattr(param_obj, "display_value", None) or cur_val)
+            eff_kind = "param"
+
+        resolved_ops.append({
+            "instance": op["instance"],
+            "master": f"{inst.library_name}:{inst.cell_name}:{inst.view_name}",
+            "kind": eff_kind,
+            "parameter": pname,
+            "current_value": cur_val,
+            "current_display": cur_disp,
+            "proposed_value": op["proposed_value"],
+        })
+
+    modified = bool(ael.call.db_design_is_modified(dsn))
+    _emit({
+        "ok": True,
+        "workspace": ws_name,
+        "design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+        "preconditions": {
+            "instance_count": len(dsn.instances),
+            "net_count": len(dsn.nets),
+            "modified_before": modified,
+        },
+        "operations": resolved_ops,
+    })
+
+try:
+    _edactx_m5_inspect()
+finally:
+    del _edactx_m5_inspect
+`
+}
+
+/**
+ * Build the revalidated, atomic `db.Transaction` execution + read-back query
+ * for an explicitly approved single-use M5 schematic plan.
+ *
+ * Fails closed without mutating if:
+ * - workspace, active window, or active LCV changed since the plan was created
+ * - instance/net counts changed since the plan was created
+ * - any target parameter's live `value` no longer matches `current_value`
+ * Rolls back automatically via `db.Transaction` on any assignment exception,
+ * refreshes GUI annotations, reads back actual post-edit values, and saves ONLY
+ * when `includeSave === true`.
+ */
+export function buildApplyApprovedSchematicPlanQuery({
+  expectedWorkspace,
+  library,
+  cell,
+  view = 'schematic',
+  preconditions,
+  operations = [],
+  includeSave = false,
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: String(expectedWorkspace),
+    library: String(library),
+    cell: String(cell),
+    view: String(view),
+    preconditions: {
+      instance_count: Number(preconditions.instance_count),
+      net_count: Number(preconditions.net_count),
+      modified_before: Boolean(preconditions.modified_before),
+    },
+    operations: operations.map((op) => ({
+      instance: String(op.instance),
+      kind: op.kind === 'var' ? 'var' : 'param',
+      parameter: String(op.parameter),
+      current_value: String(op.current_value),
+      proposed_value: String(op.proposed_value),
+    })),
+    include_save: Boolean(includeSave),
+  })
+
+  return `def _edactx_m5_apply():
+    import json
+    from keysight.ads.de import app
+
+    cfg = json.loads(${JSON.stringify(argsJson)})
+    def _emit(payload):
+        print(${JSON.stringify(EDACTX_JSON_PREFIX)} + json.dumps(payload, separators=(",", ":")))
+
+    if not bool(de.is_pde_app()):
+        _emit({"ok": False, "mutated": False, "reason_code": "not_gui_app_mode"})
+        return
+    if not bool(de.workspace_is_open()):
+        _emit({"ok": False, "mutated": False, "reason_code": "no_open_workspace"})
+        return
+
+    ws = de.active_workspace()
+    ws_name = str(ws.path.name)
+    if ws_name != cfg["expected_workspace"]:
+        _emit({"ok": False, "mutated": False, "reason_code": "bound_workspace_mismatch", "workspace": ws_name})
+        return
+
+    win = app.current_window()
+    if win is None or not bool(win.is_valid()) or not bool(app.is_design_window(win)):
+        _emit({"ok": False, "mutated": False, "reason_code": "active_window_changed_since_plan"})
+        return
+
+    dsn = app.get_design_in_uu_from_window(win)
+    if (dsn.lib_name != cfg["library"] or dsn.cell_name != cfg["cell"] or dsn.view_name != cfg["view"]):
+        _emit({
+            "ok": False,
+            "mutated": False,
+            "reason_code": "active_design_changed_since_plan",
+            "observed_design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+        })
+        return
+
+    if not bool(dsn.is_schematic):
+        _emit({"ok": False, "mutated": False, "reason_code": "not_schematic_view"})
+        return
+
+    pre = cfg["preconditions"]
+    if len(dsn.instances) != pre["instance_count"] or len(dsn.nets) != pre["net_count"]:
+        _emit({
+            "ok": False,
+            "mutated": False,
+            "reason_code": "design_topology_changed_since_plan",
+        })
+        return
+
+    # Pre-flight exact value revalidation BEFORE opening mutation transaction
+    resolved_targets = []
+    for op in cfg["operations"]:
+        inst = dsn.find_instance(op["instance"])
+        if inst is None:
+            _emit({"ok": False, "mutated": False, "reason_code": "instance_missing_at_apply", "instance": op["instance"]})
+            return
+        pname = op["parameter"]
+        if op["kind"] == "var":
+            if pname not in inst.vars:
+                _emit({"ok": False, "mutated": False, "reason_code": "var_missing_at_apply", "instance": op["instance"], "parameter": pname})
+                return
+            live_val = str(inst.vars[pname])
+            if live_val != op["current_value"]:
+                _emit({
+                    "ok": False,
+                    "mutated": False,
+                    "reason_code": "target_parameter_changed_since_plan",
+                    "instance": op["instance"],
+                    "parameter": pname,
+                    "expected_current": op["current_value"],
+                    "observed_current": live_val,
+                })
+                return
+            resolved_targets.append((inst, None, op))
+        else:
+            param_obj = inst.parameters.find(pname) if hasattr(inst.parameters, "find") else (inst.parameters[pname] if pname in inst.parameters.keys() else None)
+            if param_obj is None:
+                _emit({"ok": False, "mutated": False, "reason_code": "parameter_missing_at_apply", "instance": op["instance"], "parameter": pname})
+                return
+            live_val = str(param_obj.value)
+            if live_val != op["current_value"]:
+                _emit({
+                    "ok": False,
+                    "mutated": False,
+                    "reason_code": "target_parameter_changed_since_plan",
+                    "instance": op["instance"],
+                    "parameter": pname,
+                    "expected_current": op["current_value"],
+                    "observed_current": live_val,
+                })
+                return
+            resolved_targets.append((inst, param_obj, op))
+
+    if len(resolved_targets) > 0:
+        _db = globals().get("db")
+        if _db is None:
+            from keysight.ads.de import db_uu as _db
+        try:
+            with _db.Transaction(dsn, command="EDA Context Bridge approved edit") as txn:
+                touched_instances = {}
+                for inst, param_obj, op in resolved_targets:
+                    pname = op["parameter"]
+                    if op["kind"] == "var":
+                        inst.vars[pname] = op["proposed_value"]
+                        touched_instances.setdefault(inst.name, (inst, []))[1]
+                    else:
+                        param_obj.value = op["proposed_value"]
+                        touched_instances.setdefault(inst.name, (inst, []))[1].append(pname)
+
+                for _iname, (inst_obj, changed_params) in touched_instances.items():
+                    if len(changed_params) > 0 and hasattr(inst_obj, "invoke_item_parameter_changed_callback"):
+                        inst_obj.invoke_item_parameter_changed_callback(changed_params)
+                    if hasattr(inst_obj, "update_item_annotation"):
+                        inst_obj.update_item_annotation()
+
+                txn.commit()
+        except Exception as exc:
+            _emit({
+                "ok": False,
+                "mutated": False,
+                "rolled_back": True,
+                "reason_code": "transaction_rolled_back",
+                "error": str(exc),
+            })
+            return
+
+    saved = False
+    if cfg["include_save"]:
+        dsn.save_design()
+        saved = True
+
+    # Mandatory read-back verification from live ADS design database
+    read_back = []
+    all_verified = True
+    for op in cfg["operations"]:
+        inst = dsn.find_instance(op["instance"])
+        pname = op["parameter"]
+        if op["kind"] == "var":
+            after_val = str(inst.vars[pname])
+            after_disp = after_val
+        else:
+            p_after = inst.parameters.find(pname) if hasattr(inst.parameters, "find") else inst.parameters[pname]
+            after_val = str(p_after.value)
+            after_disp = str(getattr(p_after, "display_value", None) or after_val)
+        matched = (after_val == op["proposed_value"])
+        if not matched:
+            all_verified = False
+        read_back.append({
+            "instance": op["instance"],
+            "kind": op["kind"],
+            "parameter": pname,
+            "before_value": op["current_value"],
+            "proposed_value": op["proposed_value"],
+            "after_value": after_val,
+            "after_display": after_disp,
+            "verified_exact_match": matched,
+        })
+
+    modified_after = bool(ael.call.db_design_is_modified(dsn))
+    _emit({
+        "ok": True,
+        "mutated": len(resolved_targets) > 0,
+        "saved": saved,
+        "modified": modified_after,
+        "read_back_verified": all_verified,
+        "workspace": ws_name,
+        "design": {"library": str(dsn.lib_name), "cell": str(dsn.cell_name), "view": str(dsn.view_name)},
+        "changes": read_back,
+    })
+
+try:
+    _edactx_m5_apply()
+finally:
+    del _edactx_m5_apply
+`
+}
