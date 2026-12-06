@@ -1,6 +1,6 @@
 # M6 report: DDS result display context and bounded inspection
 
-Status: **M6 verified against live remote Keysight ADS 2027 GUI (`650`) + `hpeesofdds` over SSH (`captureFocusSnapshot`, `listDdsFiles`, `readDdsContents` in both `live_dds` and `saved_dds` modes, and `readDatasetContents`) + 23/23 Node and 6/6 Python automated tests.** Date: 2026-12-06.
+Status: **M6 verified end-to-end in real Desktop DSH (`0.2.1-rc.5`) `headless` and `web` profiles against live remote Keysight ADS 2027 GUI (`650`) + `hpeesofdds` over SSH + 23/23 Node and 6/6 Python automated tests.** Date: 2026-12-06.
 
 All host aliases, paths, session PIDs, and workspace/library/cell/file names below are redacted (`<ADS_SERVER>`, `<PID>`, `<DDS_PID>`, `<WRK>`, `<LIB>:<CELL>:schematic`, `<DDS_A>`, `<DDS_B>`).
 
@@ -43,5 +43,16 @@ Executed directly through [`src/provider-ads/cli-capture.mjs`](../../src/provide
 - **`readDdsContents` (saved `<DDS_B>.dds`):** `ok: true`, `provenance: "saved_dds"`, read via `dds.open_dds_file(...)` + `dds.close_dds_file(...)` without opening a GUI window.
 - **`readDatasetContents` (`<DDS_A>`, `Sweep1.Sweep2.AC1.AC`):** `ok: true`, `total_rows: 510`, real sweep scalars (`IBB`, `VCE`, `freq`) preserved as plain numbers and `complex128` (`IC.i`) serialized with `{ re, im, mag, phase_deg, db20 }` + magnitude stats.
 
-### C. Pending external / interactive checks (not run in this session)
-- **Live GUI schematic ↔ DDS interactive switching** and **real DSH (`headless`/`web`) end-to-end run with DDS active** (`dsh` CLI was not installed on PATH in this shell).
+### C. Real Desktop DSH `0.2.1-rc.5` `headless` & `web` integration + live remote ADS 2027 GUI
+Executed inside the installed Desktop DSH `0.2.1-rc.5` engine (`ELECTRON_RUN_AS_NODE=1`, isolated `DSH_HOME`, loopback `127.0.0.1` `/v1/messages` SSE so zero live design identifiers left the workstation) attached over SSH stdio (`ads-mcp` `0.7.0`) to the live remote ADS 2027 GUI (`<PID>`) + `hpeesofdds` (`<DDS_PID>`):
+- **Real DSH `headless` (`exitCode === 0`):**
+  - All 12 `dsh-eda-context` tools (including `ads_list_dds`, `ads_read_active_dds`, `ads_read_dds`, `ads_read_dataset`) were serialized in DSH's `/v1/messages` `tools` payload (`37` total tools).
+  - Step 1 carried exactly `1` `EDA live L0 focus` message containing `"active_dds"`, and Step 2 carried `1` (zero intra-turn duplication).
+  - Real DSH executed `ads_read_active_dds` over SSH (`ok: true`, `provenance: "live_dds"`, `active_page: "<PAGE_1>"`, `RectPlot` with `m1`/`m2` markers), `ads_read_dataset` (`ok: true`, `total_rows: 510`), `ads_read_active_schematic` (`ok: false`, `reason_code: "active_document_is_dds"`), and hard-denied a `pwsh` `ssh ... ads-mcp` bypass (`is_error: true`).
+- **Real DSH `web` (`--host 127.0.0.1 --port 0 --no-open`):**
+  - `POST /eda-context/api/refresh` (`session-dds-alpha`) -> HTTP `200`, `status: "connected"`, `active_dds` populated (`<DDS_A>`, `<PAGE_1>`, `source_design`).
+  - `GET /eda-context/api/status?sessionId=session-dds-beta` -> `snapshot: null` (zero session crossover).
+  - `POST /eda-context/api/toggle` (`session-dds-alpha`, `enabled: false`) -> `snapshot: null, contextText: ""` (immediate stale-context clearing).
+
+### D. Remaining interactive check
+- **Live GUI schematic ↔ DDS interactive switching** (switching windows inside the user's running ADS GUI and re-capturing, plus optional cloud-LLM qualitative explanation in DSH Web) was left user-triggered so the user's open GUI focus and privacy stay untouched.
