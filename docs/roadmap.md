@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: M0–M6 verified (2026-12-06). [Product vision](product-vision.md) defines target UX.
+Status: M0–M6 verified within their recorded test scopes (2026-12-06); M7 planned. Real LLM reasoning and full interactive simulation-loop acceptance remain separate from loopback tool-chain evidence. [Product vision](product-vision.md) defines target UX.
 
 | Milestone | Deliverable | Exit gate |
 |---|---|---|
@@ -11,6 +11,13 @@ Status: M0–M6 verified (2026-12-06). [Product vision](product-vision.md) defin
 | M4 | Layout context and inspection (**DONE**: [M4 report](reports/M4-layout-context-and-inspection.md)) | Open/switch to layout without selection, identify actual active layout and read bounded native layout data; explicitly gated by capability evidence |
 | M5 | Approved action round trip (**DONE**: [M5 report](reports/M5-approved-action-round-trip.md)) | On disposable design only, verified enforcement for every enabled mutation route, preview exact target/change, explicit approval, revalidate and modify through official MCP, read back GUI result; rejection/stale-state/bypass tests pass. See [editing contract](approved-editing.md). |
 | M6 | DDS result display context and inspection (**DONE**: [M6 report](reports/M6-dds-context-and-inspection.md)) | Detect active `.dds` window as a peer document, read live/saved `.dds` pages/plots/traces/markers/equations and bounded `.ds` dataset statistics/samples, and allow on-demand DDS/dataset reads from schematic/layout turns without changing active focus. |
+
+| M7A | Approved execution hardening (**NEXT**) | Verify plan-bound approval, design identity/state fingerprints, restricted tool surface, safe dispatch and uncertain-outcome reconciliation; no new write routes before this gate. |
+| M7B | Result provenance and precise metrics (**PLANNED**) | Distinguish verified source vs candidate and matched vs stale/unknown data; bounded deterministic frequency/metric queries on a known fixture. |
+| M7C | Single approved simulation action (**PLANNED**) | Discover supported native APIs, then prove one explicit approved run on a disposable schematic with identifiable completion and dataset receipt; manual fallback is not a pass. |
+| M7D | Real user workflow and productization (**PLANNED**) | Real model in DSH Web, original and modified circuit/results comparison, separate evidence and inference, documented install and resource/privacy limits. |
+
+See [M7 task contract](tasks/M7-interactive-design-simulation-loop.md) for sequencing, acceptance matrix and non-goals.
 
 Optional selected-object context can be added with M1/M2 if supported, but is not a prerequisite for design-level awareness. M0 is intentionally read-only. If active-editor identity or design-content access is inaccessible, document evidence and review a narrow in-process ADS provider before implementing one. Layout support is not claimed by schematic acceptance. DDS editing, continuous polling, Virtuoso, topology libraries and autonomous design orchestration are future work.
 

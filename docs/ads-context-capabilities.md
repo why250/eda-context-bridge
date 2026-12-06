@@ -24,3 +24,17 @@ Updated: 2026-12-06 from live remote ADS 2027 GUI and real Desktop DSH (`0.2.1-r
 | Approved ADS mutation, rejection and stale-state checks (M5) | **VERIFIED (live ADS 2027 GUI + DSH 0.2.1-rc.5)** | Read-only `ads_propose_schematic_edits` / `ads_propose_save_design` -> human approval -> pre-transaction revalidation + `db.Transaction` + `invoke_item_parameter_changed_callback` + `update_item_annotation()` + read-back without implicit save (`saved: false`); reject, replay, supersession, and stale-parameter (`target_parameter_changed_since_plan`) checks all verified live ([M5 report](reports/M5-approved-action-round-trip.md)) |
 | Active DDS result display detection & live/saved reading (M6) | **VERIFIED (live ADS 2027 GUI + `hpeesofdds` + DSH 0.2.1-rc.5)** | `hpeesofdds` runs as a separate sibling process under `hpeesofemx` (`_dds_app` is absent in `hpeesofde`); bridged officially via `de.app.dds.exec_python()` (`ael.call.de_call_dds_ael_function("python_exec_and_eval", ...)`), guarded by `/proc` sibling `hpeesofdds` check so closed DDS is never spawned. Focus distinguished via X11 `_NET_ACTIVE_WINDOW` + `dds.app.get_pyside_main_window(w).winId()` vs `de` `QApplication.topLevelWidgets()`. Live open `.dds` pages/plots/traces/markers/equations/listings read via `dds.get_dds_files()` (`provenance: "live_dds"`); closed `.dds` read via `dds.open_dds_file()` + `dds.close_dds_file()` (`provenance: "saved_dds"`). Verified end-to-end in real DSH `0.2.1-rc.5` `headless` and `web` profiles. Note: `python_exec_and_eval` uses separate `globals`/`locals` dicts, so helper functions must be nested inside the invoked function. |
 | Bounded DDS derived-expression & `.ds` dataset numerical reading (M6) | **VERIFIED (live ADS 2027 GUI)** | `Trace.variable` / `Equation.variable` (`IndexedVariableBlock` or scalar) and `keysight.ads.dataset.open(path)` varblocks expose `.to_dataframe().reset_index()` with real (`float64`) and complex (`complex128`) columns; column-indexed access (`df[col].iloc[r]`) avoids pandas mixed-dtype row upcasting to `complex128` ([M6 report](reports/M6-dds-context-and-inspection.md)). |
+
+## M7 planned probes and gates
+
+These are NOT RUN; the M0–M6 evidence above remains historical, scoped to its tested deployment.
+
+| Capability | Status | Evidence required |
+|---|---|---|
+| Plan-bound approval and fail-closed action profile | NOT RUN | M7A regression and actual DSH profile inventory/dispatch tests |
+| Relevant topology/target/state fingerprint, including save-only plan | NOT RUN | Same-count rewiring/replacement and changed state tests |
+| Deterministic dispatch and unknown-outcome reconciliation | NOT RUN | No duplicate side effects, fault injection and live read-back |
+| Dataset source and input revision association | NOT RUN | Authoritative metadata or project-owned run receipt with explicit coverage |
+| Exact bounded numerical metrics by sweep condition | NOT RUN | Known analytical/numerical fixture and real ADS result comparison |
+| Native simulation start, completion, dataset identification | NOT RUN | Installed ADS API documentation and disposable real run |
+| Real LLM interactive design/simulation loop | NOT RUN | User-authorized model, actual Web interaction and sanitized evidence |

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: proposed, not live-verified. See [product vision](product-vision.md) for the user experience.
+Status: M0–M6 implemented within their documented verification scopes; M7 extensions below are proposed. See [product vision](product-vision.md) for the user experience.
 
 ## Deployment
 
@@ -39,7 +39,7 @@ Inspect the actual official MCP configuration and DSH version. If MCP is stdio, 
 
 ## Context flow
 
-1. Engineer opens a schematic or layout in ADS; selection is optional.
+1. Engineer opens a schematic, layout or DDS in ADS; selection is optional.
 2. On a user message submission, resolve the DSH workspace/session binding to exactly one ADS host and GUI session. A binding is not a fixed library/cell/view.
 3. Query live context with a bounded deadline; capture the most recent valid EDA edit window, not OS focus after the user clicks DSH. If there is no active design, report that state; do not fall back to an arbitrary open design or cached one.
 4. Validate and minimize a snapshot (see schemas/focus-context.schema.json). Inject only for that user turn, before its first model call, using a verified DSH extension seam. Internal tool rounds retain the same design referent; do not inject repeatedly or accumulate historical copies.
@@ -59,3 +59,7 @@ Only L0 (session/workspace/design identifiers, optional selection, dirty state a
 - dsh-eda-context: DSH version-specific hooks, current-context display and toggles.
 - Approval integration (later phase): prefer DSH-native approval hooks if actually supported, with target/plan binding and verified enforcement at the dispatch boundary. No new general-purpose MCP or arbitrary-code classifier. If a safe boundary cannot be established, keep writes disabled and report the limitation.
 - No separate npm publication or backend service until justified by a working vertical slice.
+
+## M7 extension (planned)
+
+Preserve the active-document contract and two independent windows. Separate the current GUI focus, an explicitly captured action target, and the provenance of a simulation result. A DDS name match is a candidate, not a verified run-to-design link. Store private bounded run evidence (session/workspace identity, dependency-aware input fingerprint or explicit coverage gaps, run identity, settings, dataset identity and completion state); do not add it wholesale to L0. On-demand read tools return numerical metrics with units, definitions and sweep conditions. Use a fixed native simulation adapter only after capability discovery and approval hardening. No model-generated arbitrary code, new general-purpose MCP, or task scheduler. See [M7](tasks/M7-interactive-design-simulation-loop.md).
