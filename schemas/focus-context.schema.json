@@ -69,6 +69,65 @@
         }
       }
     },
+    "active_dds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "file_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "current_page": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "default_dataset": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "page_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_design": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "library",
+            "cell",
+            "view"
+          ],
+          "properties": {
+            "library": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "cell": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "view": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          }
+        }
+      }
+    },
     "selection_status": {
       "enum": [
         "known",
@@ -92,6 +151,10 @@
               "net",
               "pin",
               "shape",
+              "plot",
+              "trace",
+              "marker",
+              "equation",
               "other"
             ]
           },
@@ -122,15 +185,51 @@
     "selection_truncated": [
       "selection",
       "selection_status"
-    ],
-    "selection_status": [
-      "active_design"
-    ],
-    "modified": [
-      "active_design"
     ]
   },
   "allOf": [
+    {
+      "if": {
+        "required": [
+          "selection_status"
+        ]
+      },
+      "then": {
+        "anyOf": [
+          {
+            "required": [
+              "active_design"
+            ]
+          },
+          {
+            "required": [
+              "active_dds"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "modified"
+        ]
+      },
+      "then": {
+        "anyOf": [
+          {
+            "required": [
+              "active_design"
+            ]
+          },
+          {
+            "required": [
+              "active_dds"
+            ]
+          }
+        ]
+      }
+    },
     {
       "if": {
         "properties": {
@@ -142,8 +241,19 @@
       "then": {
         "required": [
           "session_id",
-          "workspace",
-          "active_design"
+          "workspace"
+        ],
+        "oneOf": [
+          {
+            "required": [
+              "active_design"
+            ]
+          },
+          {
+            "required": [
+              "active_dds"
+            ]
+          }
         ]
       }
     },
@@ -214,6 +324,11 @@
             },
             {
               "required": [
+                "active_dds"
+              ]
+            },
+            {
+              "required": [
                 "selection"
               ]
             },
@@ -258,6 +373,11 @@
             {
               "required": [
                 "active_design"
+              ]
+            },
+            {
+              "required": [
+                "active_dds"
               ]
             },
             {

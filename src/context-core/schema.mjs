@@ -10,6 +10,7 @@ const ALLOWED_TOP_KEYS = new Set([
   'session_id',
   'workspace',
   'active_design',
+  'active_dds',
   'selection_status',
   'selection',
   'selection_truncated',
@@ -35,7 +36,17 @@ const ERROR_STATUSES = new Set([
 ])
 
 const VALID_SELECTION_STATUSES = new Set(['known', 'unavailable'])
-const VALID_SELECTION_TYPES = new Set(['instance', 'net', 'pin', 'shape', 'other'])
+const VALID_SELECTION_TYPES = new Set([
+  'instance',
+  'net',
+  'pin',
+  'shape',
+  'plot',
+  'trace',
+  'marker',
+  'equation',
+  'other',
+])
 const REASON_CODE_RE = /^[a-z0-9_]{1,64}$/
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
 
@@ -118,6 +129,59 @@ export function validateFocusSnapshot(snapshot) {
     }
   }
 
+  if ('active_dds' in snapshot) {
+    const dds = snapshot.active_dds
+    if (!isPlainObject(dds)) {
+      errors.push('active_dds must be an object')
+    } else {
+      const allowedDdsKeys = new Set([
+        'name',
+        'file_name',
+        'current_page',
+        'default_dataset',
+        'page_count',
+        'source_design',
+      ])
+      for (const k of Object.keys(dds)) {
+        if (!allowedDdsKeys.has(k)) {
+          errors.push(`Additional property in active_dds not allowed: ${k}`)
+        }
+      }
+      if (!isBoundedString(dds.name, 1, 128)) {
+        errors.push('active_dds.name must be a string of length 1..128')
+      }
+      for (const optStr of ['file_name', 'current_page', 'default_dataset']) {
+        if (optStr in dds && !isBoundedString(dds[optStr], 1, 128)) {
+          errors.push(`active_dds.${optStr} must be a string of length 1..128`)
+        }
+      }
+      if ('page_count' in dds && (!Number.isInteger(dds.page_count) || dds.page_count < 0)) {
+        errors.push('active_dds.page_count must be a non-negative integer')
+      }
+      if ('source_design' in dds) {
+        const sd = dds.source_design
+        if (!isPlainObject(sd)) {
+          errors.push('active_dds.source_design must be an object')
+        } else {
+          for (const k of Object.keys(sd)) {
+            if (k !== 'library' && k !== 'cell' && k !== 'view') {
+              errors.push(`Additional property in active_dds.source_design not allowed: ${k}`)
+            }
+          }
+          if (!isBoundedString(sd.library, 1, 128)) {
+            errors.push('active_dds.source_design.library must be a string of length 1..128')
+          }
+          if (!isBoundedString(sd.cell, 1, 128)) {
+            errors.push('active_dds.source_design.cell must be a string of length 1..128')
+          }
+          if (!isBoundedString(sd.view, 1, 64)) {
+            errors.push('active_dds.source_design.view must be a string of length 1..64')
+          }
+        }
+      }
+    }
+  }
+
   if ('selection_status' in snapshot && !VALID_SELECTION_STATUSES.has(snapshot.selection_status)) {
     errors.push('selection_status must be "known" or "unavailable"')
   }
@@ -168,19 +232,25 @@ export function validateFocusSnapshot(snapshot) {
     if (!('selection' in snapshot)) errors.push('selection_truncated requires selection')
     if (!('selection_status' in snapshot)) errors.push('selection_truncated requires selection_status')
   }
-  if ('selection_status' in snapshot && !('active_design' in snapshot)) {
-    errors.push('selection_status requires active_design')
+  const hasTargetDoc = 'active_design' in snapshot || 'active_dds' in snapshot
+  if ('selection_status' in snapshot && !hasTargetDoc) {
+    errors.push('selection_status requires active_design or active_dds')
   }
-  if ('modified' in snapshot && !('active_design' in snapshot)) {
-    errors.push('modified requires active_design')
+  if ('modified' in snapshot && !hasTargetDoc) {
+    errors.push('modified requires active_design or active_dds')
   }
 
   // Conditional allOf rules
   if (snapshot.status === 'connected') {
-    for (const req of ['session_id', 'workspace', 'active_design']) {
+    for (const req of ['session_id', 'workspace']) {
       if (!(req in snapshot)) {
         errors.push(`status="connected" requires ${req}`)
       }
+    }
+    const hasDesign = 'active_design' in snapshot
+    const hasDds = 'active_dds' in snapshot
+    if (hasDesign === hasDds) {
+      errors.push('status="connected" requires exactly one of active_design or active_dds')
     }
   }
 
@@ -198,7 +268,7 @@ export function validateFocusSnapshot(snapshot) {
     if (!('session_id' in snapshot)) {
       errors.push('status="no_design" requires session_id')
     }
-    for (const forbidden of ['active_design', 'selection', 'selection_status', 'selection_truncated', 'modified']) {
+    for (const forbidden of ['active_design', 'active_dds', 'selection', 'selection_status', 'selection_truncated', 'modified']) {
       if (forbidden in snapshot) {
         errors.push(`status="no_design" forbids ${forbidden}`)
       }
@@ -209,7 +279,7 @@ export function validateFocusSnapshot(snapshot) {
     if (!('reason_code' in snapshot)) {
       errors.push(`status="${snapshot.status}" requires reason_code`)
     }
-    for (const forbidden of ['active_design', 'selection', 'workspace', 'selection_status', 'selection_truncated', 'modified']) {
+    for (const forbidden of ['active_design', 'active_dds', 'selection', 'workspace', 'selection_status', 'selection_truncated', 'modified']) {
       if (forbidden in snapshot) {
         errors.push(`status="${snapshot.status}" forbids ${forbidden}`)
       }

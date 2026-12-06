@@ -39,7 +39,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active design (schematic or layout) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit" or "this layout" to active_design without asking the user for library/cell/view names or object selection. Match your inspection tool to the captured view: call ads_read_active_schematic for schematics, or ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts); never infer topology or physical structure from a cell name alone, state whether provenance is live_editor or saved_or_open_db, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To inspect a referenced child or sibling cell in the bound workspace on demand, call ads_read_schematic or ads_read_layout without indexing the whole workspace; reading another cell does not change the active design. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit user approval, revalidates live state, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and then call ads_apply_approved_edits with that plan_id so DSH holds execution for explicit user approval, revalidates live state, applies atomically, and reads back actual values; never save unless explicitly requested and approved via ads_propose_save_design.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -314,7 +314,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           return {
             ok: false,
             status: snap.status,
-            reason_code: snap.reason_code ?? 'no_active_design',
+            reason_code: snap.active_dds ? 'active_document_is_dds' : (snap.reason_code ?? 'no_active_design'),
           }
         }
 
@@ -483,7 +483,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           return {
             ok: false,
             status: snap.status,
-            reason_code: snap.reason_code ?? 'no_active_design',
+            reason_code: snap.active_dds ? 'active_document_is_dds' : (snap.reason_code ?? 'no_active_design'),
           }
         }
 
@@ -600,7 +600,10 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         }
         const snap = state.turnSnapshot
         if (!snap || snap.status !== 'connected' || !snap.active_design) {
-          return { ok: false, reason_code: snap?.reason_code ?? 'no_active_design' }
+          return {
+            ok: false,
+            reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
+          }
         }
 
         let parsedEdits
@@ -689,7 +692,10 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         }
         const snap = state.turnSnapshot
         if (!snap || snap.status !== 'connected' || !snap.active_design) {
-          return { ok: false, reason_code: snap?.reason_code ?? 'no_active_design' }
+          return {
+            ok: false,
+            reason_code: snap?.active_dds ? 'active_document_is_dds' : (snap?.reason_code ?? 'no_active_design'),
+          }
         }
 
         const resolved = resolveProviderForSession(key)
@@ -792,12 +798,217 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     })
 
+    const ddsReadParams = {
+      page_name: {
+        type: 'string',
+        description: 'Optional DDS page name to inspect (defaults to the active window page / first pages).',
+      },
+      trace_filter: {
+        type: 'string',
+        description: 'Optional substring filter matching plot title, trace expression, or equation expression.',
+      },
+      include_data: {
+        type: 'boolean',
+        description: 'Include bounded evaluated numerical statistics and uniformly sampled curve points (default true).',
+      },
+      max_pages: {
+        type: 'integer',
+        description: 'Maximum pages to return when page_name is omitted (1..20, default 3).',
+      },
+      max_objects: {
+        type: 'integer',
+        description: 'Maximum plots/equations/listings per page (1..100, default 40).',
+      },
+      max_points: {
+        type: 'integer',
+        description: 'Maximum sampled points per trace/equation dataframe (2..100, default 20).',
+      },
+    }
+
+    const listDdsTool = defineReadTool({
+      name: 'ads_list_dds',
+      description:
+        'List currently opened DDS result displays (and their pages/default datasets) plus workspace .dds and .ds files inside the bound ADS workspace without changing active focus.',
+      parameters: {
+        max_files: {
+          type: 'integer',
+          description: 'Maximum files per list to return (1..200, default 50).',
+        },
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, reason_code: 'context_capture_disabled' }
+        }
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+        const expectedWs = state.turnSnapshot?.workspace ?? null
+        const result = await resolved.provider.listDdsFiles({
+          expectedWorkspace: expectedWs,
+          maxFiles: args.max_files ?? 50,
+          signal: exec?.signal,
+        })
+        return {
+          ...result,
+          active_document_unchanged: state.turnSnapshot?.active_design ?? state.turnSnapshot?.active_dds ?? null,
+        }
+      },
+    })
+
+    const readActiveDdsTool = defineReadTool({
+      name: 'ads_read_active_dds',
+      description:
+        'Read bounded actual contents (pages, plots, axes, trace expressions, markers, equations, listings, and bounded numerical summaries/samples) of the active DDS result display captured for this user turn.',
+      parameters: {
+        ...ddsReadParams,
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, reason_code: 'context_capture_disabled' }
+        }
+        const snap = state.turnSnapshot
+        if (!snap) {
+          return { ok: false, reason_code: 'no_turn_snapshot_captured' }
+        }
+        if (snap.status !== 'connected' || !snap.active_dds) {
+          return {
+            ok: false,
+            status: snap.status,
+            reason_code: snap.active_design ? 'active_document_is_not_dds' : (snap.reason_code ?? 'no_active_dds'),
+          }
+        }
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+        const result = await resolved.provider.readDdsContents({
+          ddsName: snap.active_dds.file_name || snap.active_dds.name,
+          pageName: args.page_name ?? null,
+          traceFilter: args.trace_filter ?? null,
+          includeData: args.include_data ?? true,
+          maxPages: args.max_pages ?? 3,
+          maxObjects: args.max_objects ?? 40,
+          maxPoints: args.max_points ?? 20,
+          expectedWorkspace: snap.workspace,
+          signal: exec?.signal,
+        })
+        return {
+          ...result,
+          active_dds_referent: snap.active_dds,
+        }
+      },
+    })
+
+    const readDdsTool = defineReadTool({
+      name: 'ads_read_dds',
+      description:
+        'Read bounded contents (pages, plots, traces, markers, equations, listings, and numerical summaries/samples) of a named open or workspace .dds file inside the bound ADS workspace on demand without changing the active document.',
+      parameters: {
+        dds_name: {
+          type: 'string',
+          required: true,
+          description: 'DDS name or filename (e.g. "BJT_IV_Gm_PowerCalcs" or "BJT_IV_Gm_PowerCalcs.dds").',
+        },
+        ...ddsReadParams,
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, reason_code: 'context_capture_disabled' }
+        }
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+        const expectedWs = state.turnSnapshot?.workspace ?? null
+        const result = await resolved.provider.readDdsContents({
+          ddsName: args.dds_name,
+          pageName: args.page_name ?? null,
+          traceFilter: args.trace_filter ?? null,
+          includeData: args.include_data ?? true,
+          maxPages: args.max_pages ?? 3,
+          maxObjects: args.max_objects ?? 40,
+          maxPoints: args.max_points ?? 20,
+          expectedWorkspace: expectedWs,
+          signal: exec?.signal,
+        })
+        return {
+          ...result,
+          active_document_unchanged: state.turnSnapshot?.active_design ?? state.turnSnapshot?.active_dds ?? null,
+        }
+      },
+    })
+
+    const readDatasetTool = defineReadTool({
+      name: 'ads_read_dataset',
+      description:
+        'Read bounded numerical summary statistics and uniformly sampled data rows from a simulation .ds dataset inside the bound ADS workspace without changing active focus.',
+      parameters: {
+        dataset_name: {
+          type: 'string',
+          required: true,
+          description: 'Dataset name or filename (e.g. "BJT_IV_Gm_PowerCalcs" or "BJT_IV_Gm_PowerCalcs.ds").',
+        },
+        block_name: {
+          type: 'string',
+          description: 'Optional varblock name (e.g. "SP1.SP" or "Sweep1.DC1.DC").',
+        },
+        variables: {
+          type: 'string',
+          description: 'Optional comma-separated variable/column names to filter.',
+        },
+        max_points: {
+          type: 'integer',
+          description: 'Maximum sampled rows per block (2..200, default 25).',
+        },
+        max_blocks: {
+          type: 'integer',
+          description: 'Maximum varblocks to inspect when block_name is omitted (1..16, default 4).',
+        },
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, reason_code: 'context_capture_disabled' }
+        }
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+        const expectedWs = state.turnSnapshot?.workspace ?? null
+        const result = await resolved.provider.readDatasetContents({
+          datasetName: args.dataset_name,
+          blockName: args.block_name ?? null,
+          variables: args.variables ?? null,
+          maxPoints: args.max_points ?? 25,
+          maxBlocks: args.max_blocks ?? 4,
+          expectedWorkspace: expectedWs,
+          signal: exec?.signal,
+        })
+        return {
+          ...result,
+          active_document_unchanged: state.turnSnapshot?.active_design ?? state.turnSnapshot?.active_dds ?? null,
+        }
+      },
+    })
+
     return [
       statusTool,
       readActiveTool,
       readRelatedTool,
       readActiveLayoutTool,
       readRelatedLayoutTool,
+      listDdsTool,
+      readActiveDdsTool,
+      readDdsTool,
+      readDatasetTool,
       proposeEditsTool,
       proposeSaveTool,
       applyApprovedTool,

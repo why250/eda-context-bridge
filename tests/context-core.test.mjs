@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   TARGET_MAX_TOKENS,
+  createConnectedDdsSnapshot,
   createConnectedSnapshot,
   createErrorSnapshot,
   createNoDesignSnapshot,
@@ -27,6 +28,7 @@ test('validates all committed synthetic example snapshots', () => {
     'focus-context.synthetic.json',
     'focus-context.selected.synthetic.json',
     'focus-context.layout.synthetic.json',
+    'focus-context.dds.synthetic.json',
   ]) {
     const data = JSON.parse(readFileSync(resolve(REPO_ROOT, 'examples', name), 'utf8'))
     const res = validateFocusSnapshot(data)
@@ -53,6 +55,23 @@ test('exact parity with Python jsonschema Draft202012Validator across valid and 
       activeDesign: { library: 'Example_lib', cell: 'OTA', view: 'layout' },
       selectionStatus: 'unavailable',
       capturedAt: '2026-12-05T10:00:00Z',
+    }),
+    createConnectedDdsSnapshot({
+      sessionId: '1001',
+      workspace: 'Example_wrk',
+      activeDds: {
+        name: 'OTA_AC',
+        file_name: 'OTA_AC.dds',
+        current_page: 'Gain',
+        default_dataset: 'OTA',
+        page_count: 2,
+        source_design: { library: 'Example_lib', cell: 'OTA', view: 'schematic' },
+      },
+      modified: true,
+      selectionStatus: 'known',
+      selection: [{ type: 'plot', name: 'Gain Plot' }, { type: 'marker', name: 'm1' }],
+      selectionTruncated: false,
+      capturedAt: '2026-12-06T11:00:00Z',
     }),
     createNoDesignSnapshot({
       sessionId: '1001',
@@ -107,6 +126,26 @@ test('exact parity with Python jsonschema Draft202012Validator across valid and 
       status: 'no_design',
       session_id: '1001',
       extra_field: true,
+    },
+    // Both active_design and active_dds forbidden
+    {
+      schema_version: 1,
+      eda: 'ads',
+      captured_at: '2026-12-06T11:00:00Z',
+      status: 'connected',
+      session_id: '1001',
+      workspace: 'Example_wrk',
+      active_design: { library: 'Example_lib', cell: 'OTA', view: 'schematic' },
+      active_dds: { name: 'OTA_AC' },
+    },
+    // no_design forbids active_dds
+    {
+      schema_version: 1,
+      eda: 'ads',
+      captured_at: '2026-12-06T11:00:00Z',
+      status: 'no_design',
+      session_id: '1001',
+      active_dds: { name: 'OTA_AC' },
     },
   ]
 

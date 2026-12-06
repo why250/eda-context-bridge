@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: M0–M5 verified (2026-12-06). [Product vision](product-vision.md) defines target UX.
+Status: M0–M6 verified (2026-12-06). [Product vision](product-vision.md) defines target UX.
 
 | Milestone | Deliverable | Exit gate |
 |---|---|---|
@@ -10,8 +10,9 @@ Status: M0–M5 verified (2026-12-06). [Product vision](product-vision.md) defin
 | M3 | Context panel, per-session enable toggle (**DONE**: [M3 report](reports/M3-context-panel-and-real-dsh.md)) | Compact current-view indicator matches injected snapshot, no session crossover or stale context |
 | M4 | Layout context and inspection (**DONE**: [M4 report](reports/M4-layout-context-and-inspection.md)) | Open/switch to layout without selection, identify actual active layout and read bounded native layout data; explicitly gated by capability evidence |
 | M5 | Approved action round trip (**DONE**: [M5 report](reports/M5-approved-action-round-trip.md)) | On disposable design only, verified enforcement for every enabled mutation route, preview exact target/change, explicit approval, revalidate and modify through official MCP, read back GUI result; rejection/stale-state/bypass tests pass. See [editing contract](approved-editing.md). |
+| M6 | DDS result display context and inspection (**DONE**: [M6 report](reports/M6-dds-context-and-inspection.md)) | Detect active `.dds` window as a peer document, read live/saved `.dds` pages/plots/traces/markers/equations and bounded `.ds` dataset statistics/samples, and allow on-demand DDS/dataset reads from schematic/layout turns without changing active focus. |
 
-Optional selected-object context can be added with M1/M2 if supported, but is not a prerequisite for design-level awareness. M0 is intentionally read-only. If active-editor identity or design-content access is inaccessible, document evidence and review a narrow in-process ADS provider before implementing one. Layout support is not claimed by schematic acceptance. DDS focus, continuous polling, Virtuoso, topology libraries and autonomous design orchestration are future work.
+Optional selected-object context can be added with M1/M2 if supported, but is not a prerequisite for design-level awareness. M0 is intentionally read-only. If active-editor identity or design-content access is inaccessible, document evidence and review a narrow in-process ADS provider before implementing one. Layout support is not claimed by schematic acceptance. DDS editing, continuous polling, Virtuoso, topology libraries and autonomous design orchestration are future work.
 
 ## Acceptance principles
 

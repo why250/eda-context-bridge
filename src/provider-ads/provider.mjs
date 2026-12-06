@@ -9,6 +9,7 @@
 // - Validate every emitted snapshot against `focus-context.schema.json`.
 
 import {
+  createConnectedDdsSnapshot,
   createConnectedSnapshot,
   createErrorSnapshot,
   createNoDesignSnapshot,
@@ -18,10 +19,13 @@ import {
 } from '../context-core/index.mjs'
 import {
   buildApplyApprovedSchematicPlanQuery,
+  buildBoundedDatasetReadQuery,
+  buildBoundedDdsReadQuery,
   buildBoundedLayoutReadQuery,
   buildBoundedSchematicReadQuery,
   buildInspectSchematicEditPlanQuery,
   buildL0FocusPythonQuery,
+  buildListDdsQuery,
   extractPrefixedJson,
 } from './queries.mjs'
 
@@ -251,6 +255,19 @@ export class AdsContextProvider {
             })
           }
 
+          if (probe.kind === 'connected_dds') {
+            return createConnectedDdsSnapshot({
+              sessionId: attached.sessionId,
+              workspace: probe.workspace,
+              activeDds: probe.active_dds,
+              modified: probe.modified,
+              selectionStatus: probe.selection_status,
+              selection: probe.selection,
+              selectionTruncated: probe.selection_truncated,
+              capturedAt,
+            })
+          }
+
           if (probe.kind === 'no_design') {
             return createNoDesignSnapshot({
               sessionId: attached.sessionId,
@@ -412,6 +429,153 @@ export class AdsContextProvider {
             ok: false,
             status: 'unavailable',
             reason_code: 'layout_read_failed',
+          }
+        }
+        return extractPrefixedJson(execData.stdout)
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+
+  /**
+   * List opened DDS windows and workspace `.dds` / `.ds` files inside the bound
+   * workspace without changing active focus or launching `hpeesofdds`.
+   */
+  async listDdsFiles({
+    expectedWorkspace = null,
+    maxFiles = 50,
+    signal,
+    timeoutMs,
+  } = {}) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const attached = await this.#ensureGuiSessionAttached(opSignal)
+        if (!attached.ok) {
+          return {
+            ok: false,
+            status: attached.status,
+            reason_code: attached.reasonCode,
+          }
+        }
+
+        const wsGuard = expectedWorkspace ?? this.#binding.workspace ?? attached.sessionInfo?.workspace_name ?? null
+        const code = buildListDdsQuery({
+          expectedWorkspace: wsGuard,
+          maxFiles,
+        })
+
+        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+        const execData = parseMcpToolPayload(rawExec)
+        if (execData?.success !== true) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            reason_code: 'dds_list_failed',
+          }
+        }
+        return extractPrefixedJson(execData.stdout)
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+
+  /**
+   * Perform a bounded, read-only L1 DDS inspection (pages, plots, traces,
+   * markers, equations, listings, and bounded data summaries/samples) from
+   * either the live `hpeesofdds` process (`live_dds`) or saved workspace `.dds`.
+   */
+  async readDdsContents({
+    ddsName,
+    pageName = null,
+    traceFilter = null,
+    includeData = true,
+    maxPages = 3,
+    maxObjects = 40,
+    maxPoints = 20,
+    expectedWorkspace = null,
+    signal,
+    timeoutMs,
+  }) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const attached = await this.#ensureGuiSessionAttached(opSignal)
+        if (!attached.ok) {
+          return {
+            ok: false,
+            status: attached.status,
+            reason_code: attached.reasonCode,
+          }
+        }
+
+        const wsGuard = expectedWorkspace ?? this.#binding.workspace ?? attached.sessionInfo?.workspace_name ?? null
+        const code = buildBoundedDdsReadQuery({
+          expectedWorkspace: wsGuard,
+          ddsName,
+          pageName,
+          traceFilter,
+          includeData,
+          maxPages,
+          maxObjects,
+          maxPoints,
+        })
+
+        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+        const execData = parseMcpToolPayload(rawExec)
+        if (execData?.success !== true) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            reason_code: 'dds_read_failed',
+          }
+        }
+        return extractPrefixedJson(execData.stdout)
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+
+  /**
+   * Perform a bounded, read-only L1 `.ds` simulation dataset read inside the
+   * bound workspace (`data/<name>.ds`).
+   */
+  async readDatasetContents({
+    datasetName,
+    blockName = null,
+    variables = null,
+    maxPoints = 25,
+    maxBlocks = 4,
+    expectedWorkspace = null,
+    signal,
+    timeoutMs,
+  }) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const attached = await this.#ensureGuiSessionAttached(opSignal)
+        if (!attached.ok) {
+          return {
+            ok: false,
+            status: attached.status,
+            reason_code: attached.reasonCode,
+          }
+        }
+
+        const wsGuard = expectedWorkspace ?? this.#binding.workspace ?? attached.sessionInfo?.workspace_name ?? null
+        const code = buildBoundedDatasetReadQuery({
+          expectedWorkspace: wsGuard,
+          datasetName,
+          blockName,
+          variables,
+          maxPoints,
+          maxBlocks,
+        })
+
+        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+        const execData = parseMcpToolPayload(rawExec)
+        if (execData?.success !== true) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            reason_code: 'dataset_read_failed',
           }
         }
         return extractPrefixedJson(execData.stdout)
