@@ -5,6 +5,8 @@ export {
   buildL0FocusPythonQuery,
   buildBoundedSchematicReadQuery,
   buildBoundedLayoutReadQuery,
+  buildInspectSchematicEditPlanQuery,
+  buildApplyApprovedSchematicPlanQuery,
 } from './queries.mjs'
 export {
   McpTransportError,

@@ -84,7 +84,7 @@ export function createWebRouteHandler(controller) {
         return
       }
 
-      if (req.method === 'POST' && (subPath === '/api/toggle' || subPath === '/api/refresh')) {
+      if (req.method === 'POST' && (subPath === '/api/toggle' || subPath === '/api/refresh' || subPath === '/api/plan-decision')) {
         const csrfErr = sameOriginError(req)
         if (csrfErr) {
           sendJson(res, 403, { ok: false, error: csrfErr })
@@ -104,6 +104,18 @@ export function createWebRouteHandler(controller) {
           }
           controller.setSessionEnabled(sessionId, body.enabled)
           sendJson(res, 200, { ok: true, ...controller.getIndicatorState(sessionId) })
+          return
+        }
+
+        if (subPath === '/api/plan-decision') {
+          const planId = typeof body?.planId === 'string' ? body.planId.trim() : ''
+          const decision = typeof body?.decision === 'string' ? body.decision.trim() : ''
+          const result = controller.decidePendingPlan(sessionId, planId, decision)
+          if (!result.ok) {
+            sendJson(res, 400, { ok: false, error: result.error, code: result.code })
+            return
+          }
+          sendJson(res, 200, { ok: true, plan: result.plan, ...controller.getIndicatorState(sessionId) })
           return
         }
 

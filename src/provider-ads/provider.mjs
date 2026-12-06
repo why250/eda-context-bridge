@@ -17,8 +17,10 @@ import {
   validateFocusSnapshot,
 } from '../context-core/index.mjs'
 import {
+  buildApplyApprovedSchematicPlanQuery,
   buildBoundedLayoutReadQuery,
   buildBoundedSchematicReadQuery,
+  buildInspectSchematicEditPlanQuery,
   buildL0FocusPythonQuery,
   extractPrefixedJson,
 } from './queries.mjs'
@@ -410,6 +412,116 @@ export class AdsContextProvider {
             ok: false,
             status: 'unavailable',
             reason_code: 'layout_read_failed',
+          }
+        }
+        return extractPrefixedJson(execData.stdout)
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+
+  /**
+   * Read-only pre-flight inspection for minting a bounded M5 schematic edit or
+   * save plan against the currently active schematic window. Performs zero mutations.
+   */
+  async inspectSchematicEditPlan({
+    expectedWorkspace,
+    library,
+    cell,
+    view = 'schematic',
+    operations = [],
+    signal,
+    timeoutMs,
+  }) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const attached = await this.#ensureGuiSessionAttached(opSignal)
+        if (!attached.ok) {
+          return {
+            ok: false,
+            status: attached.status,
+            reason_code: attached.reasonCode,
+          }
+        }
+        const code = buildInspectSchematicEditPlanQuery({
+          expectedWorkspace,
+          library,
+          cell,
+          view,
+          operations,
+        })
+        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+        const execData = parseMcpToolPayload(rawExec)
+        if (execData?.success !== true) {
+          return {
+            ok: false,
+            status: 'unavailable',
+            reason_code: 'plan_inspect_failed',
+            error: String(execData?.error ?? execData?.stderr ?? ''),
+          }
+        }
+        const parsed = extractPrefixedJson(execData.stdout)
+        return {
+          ...parsed,
+          session_id: attached.sessionId,
+        }
+      },
+      { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+    )
+  }
+
+  /**
+   * Execute an explicitly approved single-use M5 schematic plan after live target
+   * & precondition revalidation inside an atomic `db.Transaction`, then read back
+   * actual values. Never retries blindly on failure or disconnect.
+   */
+  async applyApprovedSchematicPlan({
+    expectedSessionId,
+    expectedWorkspace,
+    library,
+    cell,
+    view = 'schematic',
+    preconditions,
+    operations = [],
+    includeSave = false,
+    signal,
+    timeoutMs,
+  }) {
+    return this.#enqueue(
+      async (opSignal) => {
+        const attached = await this.#ensureGuiSessionAttached(opSignal)
+        if (!attached.ok) {
+          return {
+            ok: false,
+            mutated: false,
+            status: attached.status,
+            reason_code: attached.reasonCode,
+          }
+        }
+        if (expectedSessionId && String(attached.sessionId) !== String(expectedSessionId)) {
+          return {
+            ok: false,
+            mutated: false,
+            reason_code: 'session_id_changed_since_plan',
+          }
+        }
+        const code = buildApplyApprovedSchematicPlanQuery({
+          expectedWorkspace,
+          library,
+          cell,
+          view,
+          preconditions,
+          operations,
+          includeSave,
+        })
+        const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+        const execData = parseMcpToolPayload(rawExec)
+        if (execData?.success !== true) {
+          return {
+            ok: false,
+            mutated: null, // Unknown remote state on unmediated Python/transport error; fail closed!
+            reason_code: 'apply_execution_failed',
+            error: String(execData?.error ?? execData?.stderr ?? ''),
           }
         }
         return extractPrefixedJson(execData.stdout)

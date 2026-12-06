@@ -160,7 +160,28 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId])
 
-      return { state, busy, error, toggle, refresh }
+      const decidePlan = useCallback(
+        async (planId, decision) => {
+          if (!sessionId || !planId) return
+          setBusy(true)
+          try {
+            const res = await apiPost('/plan-decision', { sessionId, planId, decision })
+            if (res?.ok && res.sessionId === sessionId) {
+              setState(res)
+              setError(null)
+            } else {
+              setError(res?.error || 'Plan decision failed')
+            }
+          } catch (e) {
+            setError(String(e?.message || e))
+          } finally {
+            setBusy(false)
+          }
+        },
+        [sessionId]
+      )
+
+      return { state, busy, error, toggle, refresh, decidePlan }
     }
 
     function HeaderIndicatorPill(props) {
@@ -202,7 +223,7 @@ window.__ModuleLoader__.load({
 
     function ContextPanelBody(props) {
       const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : null
-      const { state, busy, error, toggle, refresh } = useSessionIndicator(sessionId, 2000)
+      const { state, busy, error, toggle, refresh, decidePlan } = useSessionIndicator(sessionId, 2000)
 
       if (!sessionId) {
         return h('div', { style: { padding: '12px', fontSize: '12px', opacity: 0.7 } }, 'Select or start a session to view ADS active-design context.')
@@ -272,7 +293,60 @@ window.__ModuleLoader__.load({
             : null,
           ad ? row('Selection (optional)', selectionSummary) : null,
           snap?.captured_at ? row('Captured At', snap.captured_at) : null
-        )
+        ),
+        state?.pendingPlan &&
+          h(
+            'div',
+            {
+              style: {
+                padding: '8px',
+                borderRadius: '6px',
+                border: '1px solid rgba(25,118,210,0.45)',
+                background: 'rgba(25,118,210,0.06)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+                fontSize: '12px',
+              },
+            },
+            h('strong', null, `Pending Edit Plan (${state.pendingPlan.planId.slice(0, 13)}…)`),
+            h(
+              'div',
+              null,
+              `Target: ${state.pendingPlan.design.library}:${state.pendingPlan.design.cell}:${state.pendingPlan.design.view} | Save: ${state.pendingPlan.includeSave ? 'YES' : 'NO'}`
+            ),
+            ...(state.pendingPlan.operations || []).map((op, i) =>
+              h(
+                'div',
+                { key: `${op.instance}-${op.parameter}-${i}`, style: { fontFamily: 'monospace' } },
+                `${op.instance}.${op.parameter}: "${op.current_value}" → "${op.proposed_value}"`
+              )
+            ),
+            h(
+              'div',
+              { style: { display: 'flex', gap: '6px', marginTop: '4px' } },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: busy || state.pendingPlan.approvedViaPanel,
+                  onClick: () => { void decidePlan(state.pendingPlan.planId, 'approve') },
+                  style: { padding: '3px 8px', fontSize: '12px', cursor: 'pointer' },
+                },
+                state.pendingPlan.approvedViaPanel ? 'Pre-Approved (Single Use)' : 'Pre-Approve Plan'
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: busy,
+                  onClick: () => { void decidePlan(state.pendingPlan.planId, 'reject') },
+                  style: { padding: '3px 8px', fontSize: '12px', cursor: 'pointer' },
+                },
+                'Reject Plan'
+              )
+            )
+          )
       )
     }
 
