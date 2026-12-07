@@ -20,7 +20,8 @@
 
 import { formatPlanApprovalPrompt } from './plan-store.mjs'
 
-const ADS_MCP_MUTABLE_TOOL_RE = /^mcp__[^_].*__(execute_python|start_local_session|connect_session|disconnect_session)$/
+const ADS_MCP_SESSION_CONTROL_RE = /^mcp__[^_].*__(start_local_session|connect_session|disconnect_session)$/
+const ADS_MCP_EXECUTE_PYTHON_RE = /^mcp__[^_].*__execute_python$/
 const MCP_TOOL_RE = /^mcp__[^_].*__([A-Za-z0-9_-]+)$/
 const ALLOWED_READ_ONLY_MCP_SUFFIXES = new Set(['search_docs', 'get_docs'])
 
@@ -84,7 +85,7 @@ const SHELL_BYPASS_RE = /(^|[^A-Za-z0-9_.-])(ssh|ads-mcp|hpeesofsim)(\.exe)?(\s|
 const DEFAULT_SESSION_KEY = '__default__'
 
 export const RAW_ADS_PYTHON_DENY_REASON =
-  'EDA Context Bridge gate: direct calls to execute_python / start_local_session / connect_session / disconnect_session are denied to prevent unapproved ADS mutations or session drift. Use ads_read_active_schematic / ads_read_active_layout / ads_read_active_dds / ads_read_dds / ads_read_dataset / ads_get_simulation_status for reads, ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits, or ads_propose_simulation_run -> ads_run_approved_simulation for user-approved simulation runs.'
+  'EDA Context Bridge gate: direct calls to execute_python / start_local_session / connect_session / disconnect_session are denied to prevent unapproved ADS mutations or session drift. Use ads_read_schematic / ads_read_layout / ads_list_dds (lists .dds displays and data/*.ds datasets) / ads_read_dds / ads_read_dataset / ads_get_simulation_status / ads_context_status for reads, ads_propose_schematic_edits -> ads_apply_approved_edits for user-approved bounded edits, or ads_propose_simulation_run -> ads_run_approved_simulation for user-approved simulation runs.'
 
 export const SHELL_ADS_BYPASS_DENY_REASON =
   'EDA Context Bridge gate: invoking ssh, ads-mcp, or ADS batch binaries through a shell tool is denied so all ADS access stays within the session-bound, approval-enforced MCP channel.'
@@ -129,6 +130,33 @@ function isNestedPtcExecution(exec) {
   return exec?.parent !== undefined && exec?.parent !== null
 }
 
+function isApprovedExecutePythonEnabled(options, actionMode) {
+  if (actionMode !== 'approved-only') return false
+  return typeof options.getAllowApprovedExecutePython === 'function'
+    ? Boolean(options.getAllowApprovedExecutePython())
+    : Boolean(options.allowApprovedExecutePython)
+}
+
+function formatExecutePythonApprovalPrompt(exec) {
+  const args = parseExecArgs(exec?.arguments)
+  const rawCode = typeof args.code === 'string' ? args.code : String(args.__raw ?? '')
+  const trimmed = rawCode.trim()
+  const lines = trimmed ? trimmed.split(/\r?\n/).length : 0
+  const maxPreview = 500
+  const preview = trimmed.length > maxPreview
+    ? `${trimmed.slice(0, maxPreview)}\n... [truncated ${trimmed.length - maxPreview} chars]`
+    : trimmed || '(empty code)'
+  const en =
+    `Approve direct ADS execute_python call (${lines} lines, ${trimmed.length} chars) in the bound ADS session?\n` +
+    `Warning: direct execute_python is not protected by automatic schematic fingerprint or save=NO guards.\n` +
+    `--- Python code ---\n${preview}`
+  const zh =
+    `是否批准在已绑定的 ADS 会话中直接执行 execute_python（${lines} 行，${trimmed.length} 字符）？\n` +
+    `注意：直接执行 Python 不会自动校验原理图指纹或阻止保存操作。\n` +
+    `--- Python 代码 ---\n${preview}`
+  return { reason: en, displayReason: { en, zh } }
+}
+
 function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
   if (!exec || typeof exec.name !== 'string') return null
   if (isVerifiedInternalCall(exec, internalCallIds)) {
@@ -138,13 +166,31 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
   const actionMode = typeof options.getActionMode === 'function'
     ? options.getActionMode()
     : (options.actionMode ?? 'approved-only')
+  const allowApprovedPy = isApprovedExecutePythonEnabled(options, actionMode)
+  const isDirectExecutePython = ADS_MCP_EXECUTE_PYTHON_RE.test(exec.name)
 
-  if (ADS_MCP_MUTABLE_TOOL_RE.test(exec.name)) {
+  if (ADS_MCP_SESSION_CONTROL_RE.test(exec.name)) {
+    return { kind: 'deny', reason: RAW_ADS_PYTHON_DENY_REASON }
+  }
+  if (isDirectExecutePython && !allowApprovedPy) {
     return { kind: 'deny', reason: RAW_ADS_PYTHON_DENY_REASON }
   }
 
   if (actionMode === 'approved-only') {
-    if (MCP_TOOL_RE.test(exec.name)) {
+    if (isDirectExecutePython) {
+      if (isNestedPtcExecution(exec)) {
+        return {
+          kind: 'deny',
+          reason: `EDA Context Bridge gate: nested programmatic invocation of "${exec.name}" inside run_code is denied.`,
+        }
+      }
+      if (isSubagentExecution(exec)) {
+        return {
+          kind: 'deny',
+          reason: `EDA Context Bridge gate: delegated subagents cannot invoke "${exec.name}".`,
+        }
+      }
+    } else if (MCP_TOOL_RE.test(exec.name)) {
       const match = MCP_TOOL_RE.exec(exec.name)
       const suffix = match?.[1] ?? ''
       if (!ALLOWED_READ_ONLY_MCP_SUFFIXES.has(suffix)) {
@@ -274,6 +320,22 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null, 
     }
   }
 
+  const actionMode = typeof options.getActionMode === 'function'
+    ? options.getActionMode()
+    : (options.actionMode ?? 'approved-only')
+  if (ADS_MCP_EXECUTE_PYTHON_RE.test(exec?.name) && isApprovedExecutePythonEnabled(options, actionMode)) {
+    const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
+    if (tokenKey && options.askedTokens) {
+      options.askedTokens.add(tokenKey)
+    }
+    const prompt = formatExecutePythonApprovalPrompt(exec)
+    return {
+      kind: 'ask',
+      reason: prompt.reason,
+      displayReason: prompt.displayReason,
+    }
+  }
+
   return null
 }
 
@@ -283,11 +345,18 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null, 
  */
 export function createMonotonicToolGuard(internalCallIds, planStore = null, options = {}) {
   return function edaMonotonicGuard(exec) {
+    if (isVerifiedInternalCall(exec, internalCallIds)) {
+      return undefined
+    }
     const denied = checkBaseDenials(exec, internalCallIds, planStore, options)
     if (denied) {
       return { reason: denied.reason, info: { name: 'EdaGateError', code: 'EDA_GATE_DENIED' } }
     }
-    if ((PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name) || isSimulationCancelCall(exec)) && options.askedTokens) {
+    const requiresApproval =
+      PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name) ||
+      isSimulationCancelCall(exec) ||
+      ADS_MCP_EXECUTE_PYTHON_RE.test(exec?.name)
+    if (requiresApproval && options.askedTokens) {
       const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
       if (!tokenKey || !options.askedTokens.has(tokenKey)) {
         return {

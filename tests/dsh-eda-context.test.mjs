@@ -296,8 +296,8 @@ test('M2 full flow: Turn 1 explain schematic (no selection), mid-turn focus stab
     // Simulate engineer clicking another window mid-turn BEFORE step 2 tool call!
     liveGuiActiveCell = 'LNA_Stage'
 
-    // Step 2: Model calls ads_read_active_schematic -> MUST read OTA_Top (turn 1 referent), NOT LNA_Stage!
-    const activeRead1 = await host.callRegisteredTool('ads_read_active_schematic', {}, { agentId: 'eng-session' })
+    // Step 2: Model calls ads_read_schematic without library/cell -> MUST read OTA_Top (turn 1 referent), NOT LNA_Stage!
+    const activeRead1 = await host.callRegisteredTool('ads_read_schematic', {}, { agentId: 'eng-session' })
     assert.equal(activeRead1.isError, false)
     assert.equal(activeRead1.value.ok, true)
     assert.equal(activeRead1.value.design.cell, 'OTA_Top')
@@ -359,7 +359,7 @@ test('M2 full flow: Turn 1 explain schematic (no selection), mid-turn focus stab
     assert.equal(l0Captures, 2)
     assert.ok(t2s1.admittedContext.includes('"cell":"LNA_Stage"'))
 
-    const activeRead2 = await host.callRegisteredTool('ads_read_active_schematic', {}, { agentId: 'eng-session' })
+    const activeRead2 = await host.callRegisteredTool('ads_read_schematic', {}, { agentId: 'eng-session' })
     assert.equal(activeRead2.isError, false)
     assert.equal(activeRead2.value.design.cell, 'LNA_Stage')
     assert.equal(activeRead2.value.instances[0].name, 'FET1')
@@ -404,7 +404,7 @@ test('per-session enable toggle isolates sessions and suppresses injection when 
     assert.equal(disabledTurn.admittedContext, '')
     assert.equal(captures, 0)
 
-    const blockedRead = await host.callRegisteredTool('ads_read_active_schematic', {}, { agentId: 'sess-disabled' })
+    const blockedRead = await host.callRegisteredTool('ads_read_schematic', {}, { agentId: 'sess-disabled' })
     assert.equal(blockedRead.value.ok, false)
     assert.equal(blockedRead.value.reason_code, 'context_capture_disabled')
 

@@ -16,6 +16,7 @@ import {
 import { createSessionBinding } from '../src/context-core/index.mjs'
 import { apply as applyPlugin } from '../src/dsh-eda-context/index.mjs'
 import { createDshToolsMcpCaller } from '../src/dsh-eda-context/mcp-bridge.mjs'
+import { createMonotonicToolGuard, decideToolDispatchGate } from '../src/dsh-eda-context/safety-gate.mjs'
 
 function runPythonHardening({
   code,
@@ -932,7 +933,7 @@ test('M7A A3: no batch-to-single fallback after mutation dispatch, lost-response
     assert.equal(blockedProp.value.reason_code, 'unresolved_outcome_reconciliation_required')
 
     // Independent read-only schematic read observes R1 == '90 Ohm' and reconciles!
-    const reconRead = await host.callTool('ads_read_active_schematic', {})
+    const reconRead = await host.callTool('ads_read_schematic', {})
     assert.equal(reconRead.value.ok, true)
     assert.equal(reconRead.value.reconciliation.reconciled, true)
     assert.equal(reconRead.value.reconciliation.classification, 'reconciled_applied')
@@ -1029,6 +1030,123 @@ test('M7A A2/A3 compat: DSH 0.2.1-rc.5 message-only approval denial marks plans 
     assert.equal(replayUnavail.isError, true)
     assert.equal(replayUnavail.gate, 'deny')
     assert.match(replayUnavail.reason, /status="invalidated"/)
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('UDD opt-in allowApprovedExecutePython gates execute_python behind native ask + monotonic guard while keeping session controls denied', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'edactx-udd-py-'))
+  writeFileSync(join(wsDir, '.mcp.json'), JSON.stringify({ mcpServers: { 'ads-synth': { command: 'node', args: ['-v'] } } }), 'utf8')
+  mkdirSync(join(wsDir, '.local'), { recursive: true })
+  writeFileSync(
+    join(wsDir, '.local', 'eda-context-binding.json'),
+    JSON.stringify({ sessionId: 77, workspace: 'W', allowApprovedExecutePython: true }),
+    'utf8'
+  )
+
+  const host = createHardenedMockHost({ withGuard: true })
+  let directPyExecs = 0
+  host.ctx.tools.register({
+    name: 'mcp__ads-synth__execute_python',
+    execute: async () => {
+      directPyExecs += 1
+      return { success: true, stdout: '["ds1.ds"]' }
+    },
+  })
+  host.ctx.tools.register({
+    name: 'mcp__ads-synth__connect_session',
+    execute: async () => ({ connected: true }),
+  })
+
+  try {
+    applyPlugin(host.ctx, {
+      workspaceRoot: wsDir,
+      mcpCaller: {
+        async callTool(name) {
+          if (name === 'list_sessions') return { active: 77, mode: 'remote', sessions: [{ id: 77, pid: 77, workspace_name: 'W' }] }
+          return { success: true, stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({ kind: 'no_design', workspace: 'W', reason_code: 'no_open_design_window' })}\n` }
+        },
+      },
+      persistSessionToggles: false,
+    })
+
+    // 1. Session control remains hard-denied even when allowApprovedExecutePython=true
+    const connRes = await host.callTool('mcp__ads-synth__connect_session', { session_id: 99 })
+    assert.equal(connRes.isError, true)
+    assert.equal(connRes.gate, 'deny')
+
+    // 2. Nested PTC & subagent calls to execute_python remain hard-denied
+    const ptcRes = await host.callTool('mcp__ads-synth__execute_python', { code: 'print(1)' }, { parent: 'run_code' })
+    assert.equal(ptcRes.isError, true)
+    assert.equal(ptcRes.gate, 'deny')
+
+    const subRes = await host.callTool(
+      'mcp__ads-synth__execute_python',
+      { code: 'print(1)' },
+      { agent: { id: 'sess-sub', session: { header: { origin: 'subagent' } } } }
+    )
+    assert.equal(subRes.isError, true)
+    assert.equal(subRes.gate, 'deny')
+
+    // 3. Rejection blocks execution
+    host.setApprovalPolicy('reject')
+    const rejRes = await host.callTool('mcp__ads-synth__execute_python', { code: 'print("hi")' })
+    assert.equal(rejRes.isError, true)
+    assert.equal(rejRes.gate, 'rejected')
+    assert.equal(directPyExecs, 0)
+
+    // 4. Approval executes once and monotonic guard checks askedTokens
+    host.setApprovalPolicy('allow')
+    const okRes = await host.callTool('mcp__ads-synth__execute_python', { code: 'print("hi")' })
+    assert.equal(okRes.isError, false)
+    assert.equal(directPyExecs, 1)
+
+    const askedTokens = new Set()
+    const askDecision = decideToolDispatchGate(
+      {
+        token: Symbol('t1'),
+        name: 'mcp__ads-synth__execute_python',
+        arguments: { code: 'print("preview_me")' },
+        agent: { id: 'sess-1', session: { header: {} } },
+      },
+      new Set(),
+      null,
+      { actionMode: 'approved-only', allowApprovedExecutePython: true, askedTokens }
+    )
+    assert.equal(askDecision.kind, 'ask')
+    assert.match(askDecision.reason, /preview_me/)
+    assert.match(askDecision.displayReason.zh, /preview_me/)
+
+    const monoGuard = createMonotonicToolGuard(new Set(), null, {
+      actionMode: 'approved-only',
+      allowApprovedExecutePython: true,
+      askedTokens,
+    })
+    const bypassGuardRes = monoGuard({
+      token: Symbol('unasked'),
+      name: 'mcp__ads-synth__execute_python',
+      arguments: { code: 'print(1)' },
+      agent: { id: 'sess-1', session: { header: {} } },
+    })
+    assert.equal(bypassGuardRes.info.code, 'APPROVAL_GATE_BYPASSED')
+
+    // 5. Read-only mode still hard-denies execute_python even if allowApprovedExecutePython=true
+    const roHost = createHardenedMockHost({ withGuard: true })
+    roHost.ctx.tools.register({
+      name: 'mcp__ads-synth__execute_python',
+      execute: async () => ({ success: true }),
+    })
+    applyPlugin(roHost.ctx, {
+      workspaceRoot: wsDir,
+      actionMode: 'read-only',
+      allowApprovedExecutePython: true,
+      mcpCaller: { async callTool() { return { active: 77, mode: 'remote', sessions: [] } } },
+      persistSessionToggles: false,
+    })
+    const roPy = await roHost.callTool('mcp__ads-synth__execute_python', { code: 'print(1)' })
+    assert.equal(roPy.isError, true)
+    assert.equal(roPy.gate, 'deny')
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
   }

@@ -7,9 +7,10 @@
 //   plus same-origin `/eda-context/api/*` routes backing the M3 DSH Web compact
 //   active-design indicator & sidebar panel (`client.js`) with zero session
 //   crossover and zero stale context.
-// - Registers narrow read-only schematic tools (`ads_context_status`,
-//   `ads_read_active_schematic`, `ads_read_schematic`) and enforces read-only
-//   safety on `tools/pre-execute`.
+// - Registers narrow read/action tools (`ads_context_status`, `ads_read_schematic`,
+//   `ads_read_layout`, `ads_list_dds`, `ads_read_dds`, `ads_read_dataset`,
+//   `ads_propose_*`, `ads_apply_approved_edits`, `ads_run_approved_simulation`,
+//   `ads_get_simulation_status`) and enforces approval/read-only safety on `tools/pre-execute`.
 
 import crypto from 'node:crypto'
 import {
@@ -41,7 +42,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_active_schematic for schematics, ads_read_active_layout for layouts (using optional bbox, layer_filter, or net_filter parameters when narrowing large layouts), or ads_read_active_dds for DDS result displays; never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples; when comparing before/after results, use identical metric_variable, condition_json, representation, reference_mode, cutoff_drop_db, and interp parameters and state each dataset\'s provenance_association. To inspect a referenced child/sibling cell or an opened/workspace DDS or .ds dataset in the bound workspace on demand, call ads_read_schematic, ads_read_layout, ads_list_dds, ads_read_dds, or ads_read_dataset without indexing the whole workspace; reading another cell or result does not change the active document. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and immediately call ads_apply_approved_edits with that plan_id (do NOT ask separately via ask_user_question first, because DSH presents the native interactive approval prompt on ads_apply_approved_edits); never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and immediately call ads_run_approved_simulation with that plan_id so DSH holds execution for separate native approval; if proposing edits or simulations returns active_document_is_dds, inform the engineer to focus the schematic window in ADS for the next turn. Poll long runs or reconcile unknown launch/edit outcomes with ads_get_simulation_status / ads_read_active_schematic instead of retrying blindly.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_schematic (omit library/cell for the active schematic, or pass library/cell for a child/sibling cell), ads_read_layout (omit library/cell for the active layout, with optional bbox, layer_filter, or net_filter), or ads_read_dds (omit dds_name for the active DDS, or pass dds_name for another .dds file); never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To discover or list available .ds simulation datasets (in data/) and .dds files in the bound workspace, call ads_list_dds first. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples; when comparing before/after results, use identical metric_variable, condition_json, representation, reference_mode, cutoff_drop_db, and interp parameters and state each dataset\'s provenance_association. Reading another cell, DDS, or dataset in the bound workspace on demand does not change the active document or index the whole workspace. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and immediately call ads_apply_approved_edits with that plan_id (do NOT ask separately via ask_user_question first, because DSH presents the native interactive approval prompt on ads_apply_approved_edits); never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and immediately call ads_run_approved_simulation with that plan_id so DSH holds execution for separate native approval; if proposing edits or simulations returns active_document_is_dds, inform the engineer to focus the schematic window in ADS for the next turn. Poll long runs or reconcile unknown launch/edit outcomes with ads_get_simulation_status / ads_read_schematic instead of retrying blindly. Prefer the bounded ads_* tools for standard operations; only invoke execute_python (when enabled behind user approval) for specialized ADS queries not covered by the built-in tools, and never call connect_session, disconnect_session, or start_local_session.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -248,6 +249,15 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     return computeEffectiveActionProfile(requested).actionMode
   }
 
+  function getAllowApprovedExecutePython(sessionKey = DEFAULT_SESSION_KEY) {
+    if (getEffectiveActionMode(sessionKey) !== 'approved-only') return false
+    const wsPath = workspaceForSession(sessionKey)
+    const cfg = resolveProjectBindingConfig(wsPath, pluginConfig)
+    return cfg.ok
+      ? Boolean(cfg.allowApprovedExecutePython)
+      : Boolean(pluginConfig.allowApprovedExecutePython)
+  }
+
   async function captureIntoSessionState(sessionKey, { turn, signal } = {}) {
     const state = getOrInitSessionState(sessionKey)
     if (typeof turn === 'number') {
@@ -411,93 +421,62 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     })
 
-    const readActiveTool = defineReadTool({
-      name: 'ads_read_active_schematic',
-      description:
-        'Read bounded actual circuit contents (instances, parameters, VAR definitions, terminals, nets, pin-to-net connectivity, modified flag, and live_editor vs saved_or_open_db provenance) of the active schematic captured for this user turn. Requires no user selection or manual design name.',
-      parameters: {
-        max_instances: {
-          type: 'integer',
-          description: 'Maximum instances to return (1..200, default 50).',
-        },
-        max_nets: {
-          type: 'integer',
-          description: 'Maximum nets to return (1..200, default 50).',
-        },
-        max_params: {
-          type: 'integer',
-          description: 'Maximum parameters per instance to return (1..50, default 12).',
-        },
-      },
-      async execute(args, exec) {
-        const key = sessionKeyFromAgent(exec?.agent)
-        const state = getOrInitSessionState(key)
-        if (!state.enabled) {
-          return { ok: false, reason_code: 'context_capture_disabled' }
-        }
-        const snap = state.turnSnapshot
-        if (!snap) {
-          return { ok: false, reason_code: 'no_turn_snapshot_captured' }
-        }
-        if (snap.status !== 'connected' || !snap.active_design) {
-          return {
-            ok: false,
-            status: snap.status,
-            reason_code: snap.active_dds ? 'active_document_is_dds' : (snap.reason_code ?? 'no_active_design'),
-          }
-        }
-
-        const resolved = resolveProviderForSession(key)
-        if (!resolved.ok || !resolved.provider) {
-          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
-        }
-
-        const unresolved = planStore.getUnresolvedOutcome(key)
-        const needsReconcile = Boolean(
-          unresolved &&
-          unresolved.design.library === snap.active_design.library &&
-          unresolved.design.cell === snap.active_design.cell &&
-          unresolved.design.view === snap.active_design.view
-        )
-
-        const result = await resolved.provider.readSchematicContents({
-          library: snap.active_design.library,
-          cell: snap.active_design.cell,
-          view: snap.active_design.view,
-          expectedWorkspace: snap.workspace,
-          maxInstances: needsReconcile ? Math.max(args.max_instances ?? 50, 200) : (args.max_instances ?? 50),
-          maxNets: args.max_nets ?? 50,
-          maxParams: needsReconcile ? Math.max(args.max_params ?? 12, 50) : (args.max_params ?? 12),
-          includeFingerprint: needsReconcile,
-          signal: exec?.signal,
-        })
-        const reconciliation = needsReconcile ? planStore.reconcileFromSchematicRead(key, result) : null
+    function resolveCellviewReadTarget(args, state, defaultView) {
+      const hasLib = typeof args.library === 'string' && args.library.trim() !== ''
+      const hasCell = typeof args.cell === 'string' && args.cell.trim() !== ''
+      if (hasLib !== hasCell) {
         return {
-          ...result,
-          active_design_referent: snap.active_design,
-          ...(reconciliation ? { reconciliation } : {}),
+          ok: false,
+          reason_code: 'incomplete_target_design',
+          error: 'Provide both library and cell when reading a specific cellview, or omit both to read the active document.',
         }
-      },
-    })
+      }
+      if (hasLib && hasCell) {
+        return {
+          ok: true,
+          isActiveTarget: false,
+          library: args.library.trim(),
+          cell: args.cell.trim(),
+          view: typeof args.view === 'string' && args.view.trim() ? args.view.trim() : defaultView,
+        }
+      }
+      const snap = state.turnSnapshot
+      if (!snap) {
+        return { ok: false, reason_code: 'no_turn_snapshot_captured' }
+      }
+      if (snap.status !== 'connected' || !snap.active_design) {
+        return {
+          ok: false,
+          status: snap.status,
+          reason_code: snap.active_dds ? 'active_document_is_dds' : (snap.reason_code ?? 'no_active_design'),
+        }
+      }
+      return {
+        ok: true,
+        isActiveTarget: true,
+        library: snap.active_design.library,
+        cell: snap.active_design.cell,
+        view: snap.active_design.view,
+        activeDesign: snap.active_design,
+      }
+    }
 
-    const readRelatedTool = defineReadTool({
+    const readSchematicTool = defineReadTool({
       name: 'ads_read_schematic',
       description:
-        'Read bounded actual circuit contents of a specific schematic cellview (e.g. a referenced child subcircuit) within the currently bound ADS workspace on demand. Does not index the whole workspace and does not change the active design context.',
+        'Read bounded actual circuit contents (instances, parameters, VAR definitions, terminals, nets, pin-to-net connectivity, modified flag, and live_editor vs saved_or_open_db provenance). Omit library/cell to read the active schematic captured for this turn, or pass library and cell to inspect a child/sibling schematic in the bound workspace without changing active focus.',
       parameters: {
         library: {
           type: 'string',
-          required: true,
-          description: 'Open library name inside the bound ADS workspace.',
+          description: 'Optional library name inside the bound ADS workspace. Omit both library and cell to read the active schematic.',
         },
         cell: {
           type: 'string',
-          required: true,
-          description: 'Cell name to inspect.',
+          description: 'Optional cell name to inspect. Omit both library and cell to read the active schematic.',
         },
         view: {
           type: 'string',
-          description: 'Schematic view name (defaults to "schematic").',
+          description: 'Optional schematic view name when library/cell are provided (defaults to "schematic").',
         },
         max_instances: {
           type: 'integer',
@@ -518,25 +497,27 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         if (!state.enabled) {
           return { ok: false, reason_code: 'context_capture_disabled' }
         }
+        const target = resolveCellviewReadTarget(args, state, 'schematic')
+        if (!target.ok) return target
+
         const resolved = resolveProviderForSession(key)
         if (!resolved.ok || !resolved.provider) {
           return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
 
-        const viewName = args.view ?? 'schematic'
         const unresolved = planStore.getUnresolvedOutcome(key)
         const needsReconcile = Boolean(
           unresolved &&
-          unresolved.design.library === args.library &&
-          unresolved.design.cell === args.cell &&
-          unresolved.design.view === viewName
+          unresolved.design.library === target.library &&
+          unresolved.design.cell === target.cell &&
+          unresolved.design.view === target.view
         )
 
         const expectedWs = state.turnSnapshot?.workspace ?? unresolved?.workspace ?? null
         const result = await resolved.provider.readSchematicContents({
-          library: args.library,
-          cell: args.cell,
-          view: viewName,
+          library: target.library,
+          cell: target.cell,
+          view: target.view,
           expectedWorkspace: expectedWs,
           maxInstances: needsReconcile ? Math.max(args.max_instances ?? 50, 200) : (args.max_instances ?? 50),
           maxNets: args.max_nets ?? 50,
@@ -547,7 +528,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         const reconciliation = needsReconcile ? planStore.reconcileFromSchematicRead(key, result) : null
         return {
           ...result,
-          active_design_unchanged: state.turnSnapshot?.active_design ?? null,
+          ...(target.isActiveTarget
+            ? { active_design_referent: target.activeDesign }
+            : { active_design_unchanged: state.turnSnapshot?.active_design ?? null }),
           ...(reconciliation ? { reconciliation } : {}),
         }
       },
@@ -614,77 +597,22 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     }
 
-    const readActiveLayoutTool = defineReadTool({
-      name: 'ads_read_active_layout',
-      description:
-        'Read bounded actual physical layout data (user units, overall bbox, resolved technology layers, per-layer shape counts, bounded shapes, instances, terminals/pins, nets, provenance, and explicit verification limits) of the active layout captured for this user turn. Supports optional spatial (bbox), layer, and net filters without requiring user selection.',
-      parameters: {
-        ...layoutFilterParams,
-      },
-      async execute(args, exec) {
-        const key = sessionKeyFromAgent(exec?.agent)
-        const state = getOrInitSessionState(key)
-        if (!state.enabled) {
-          return { ok: false, reason_code: 'context_capture_disabled' }
-        }
-        const snap = state.turnSnapshot
-        if (!snap) {
-          return { ok: false, reason_code: 'no_turn_snapshot_captured' }
-        }
-        if (snap.status !== 'connected' || !snap.active_design) {
-          return {
-            ok: false,
-            status: snap.status,
-            reason_code: snap.active_dds ? 'active_document_is_dds' : (snap.reason_code ?? 'no_active_design'),
-          }
-        }
-
-        const parsedBox = parseOptionalRegionBbox(args)
-        if (!parsedBox.ok) return parsedBox
-
-        const resolved = resolveProviderForSession(key)
-        if (!resolved.ok || !resolved.provider) {
-          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
-        }
-
-        const result = await resolved.provider.readLayoutContents({
-          library: snap.active_design.library,
-          cell: snap.active_design.cell,
-          view: snap.active_design.view,
-          expectedWorkspace: snap.workspace,
-          regionBbox: parsedBox.regionBbox,
-          layerFilter: args.layer_filter ?? null,
-          netFilter: args.net_filter ?? null,
-          maxShapes: args.max_shapes ?? 50,
-          maxInstances: args.max_instances ?? 50,
-          maxNets: args.max_nets ?? 50,
-          signal: exec?.signal,
-        })
-        return {
-          ...result,
-          active_design_referent: snap.active_design,
-        }
-      },
-    })
-
-    const readRelatedLayoutTool = defineReadTool({
+    const readLayoutTool = defineReadTool({
       name: 'ads_read_layout',
       description:
-        'Read bounded actual physical layout data of a specific layout cellview (e.g. a referenced child layout) within the currently bound ADS workspace on demand, with optional spatial/layer/net filters. Does not index the whole workspace and does not change the active design context.',
+        'Read bounded actual physical layout data (user units, overall bbox, resolved technology layers, per-layer shape counts, bounded shapes, instances, terminals/pins, nets, provenance, and explicit verification limits). Omit library/cell to read the active layout captured for this turn, or pass library and cell to inspect another layout cellview in the bound workspace without changing active focus.',
       parameters: {
         library: {
           type: 'string',
-          required: true,
-          description: 'Open library name inside the bound ADS workspace.',
+          description: 'Optional library name inside the bound ADS workspace. Omit both library and cell to read the active layout.',
         },
         cell: {
           type: 'string',
-          required: true,
-          description: 'Cell name to inspect.',
+          description: 'Optional cell name to inspect. Omit both library and cell to read the active layout.',
         },
         view: {
           type: 'string',
-          description: 'Layout view name (defaults to "layout").',
+          description: 'Optional layout view name when library/cell are provided (defaults to "layout").',
         },
         ...layoutFilterParams,
       },
@@ -694,6 +622,8 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         if (!state.enabled) {
           return { ok: false, reason_code: 'context_capture_disabled' }
         }
+        const target = resolveCellviewReadTarget(args, state, 'layout')
+        if (!target.ok) return target
 
         const parsedBox = parseOptionalRegionBbox(args)
         if (!parsedBox.ok) return parsedBox
@@ -705,9 +635,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
 
         const expectedWs = state.turnSnapshot?.workspace ?? null
         const result = await resolved.provider.readLayoutContents({
-          library: args.library,
-          cell: args.cell,
-          view: args.view ?? 'layout',
+          library: target.library,
+          cell: target.cell,
+          view: target.view,
           expectedWorkspace: expectedWs,
           regionBbox: parsedBox.regionBbox,
           layerFilter: args.layer_filter ?? null,
@@ -719,7 +649,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         })
         return {
           ...result,
-          active_design_unchanged: state.turnSnapshot?.active_design ?? null,
+          ...(target.isActiveTarget
+            ? { active_design_referent: target.activeDesign }
+            : { active_design_unchanged: state.turnSnapshot?.active_design ?? null }),
         }
       },
     })
@@ -1092,7 +1024,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     const listDdsTool = defineReadTool({
       name: 'ads_list_dds',
       description:
-        'List currently opened DDS result displays (and their pages/default datasets) plus workspace .dds and .ds files inside the bound ADS workspace without changing active focus.',
+        'List available .ds simulation datasets (in data/), currently opened DDS result displays (and their pages/default datasets), and workspace .dds files inside the bound ADS workspace without changing active focus.',
       parameters: {
         max_files: {
           type: 'integer',
@@ -1122,67 +1054,14 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     })
 
-    const readActiveDdsTool = defineReadTool({
-      name: 'ads_read_active_dds',
-      description:
-        'Read bounded actual contents (pages, plots, axes, trace expressions, markers, equations, listings, and bounded numerical summaries/samples) of the active DDS result display captured for this user turn.',
-      parameters: {
-        ...ddsReadParams,
-      },
-      async execute(args, exec) {
-        const key = sessionKeyFromAgent(exec?.agent)
-        const state = getOrInitSessionState(key)
-        if (!state.enabled) {
-          return { ok: false, reason_code: 'context_capture_disabled' }
-        }
-        const snap = state.turnSnapshot
-        if (!snap) {
-          return { ok: false, reason_code: 'no_turn_snapshot_captured' }
-        }
-        if (snap.status !== 'connected' || !snap.active_dds) {
-          return {
-            ok: false,
-            status: snap.status,
-            reason_code: snap.active_design ? 'active_document_is_not_dds' : (snap.reason_code ?? 'no_active_dds'),
-          }
-        }
-        const resolved = resolveProviderForSession(key)
-        if (!resolved.ok || !resolved.provider) {
-          return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
-        }
-        const dsCandidateName = snap.active_dds.default_dataset || snap.active_dds.name
-        const expectedReceipt = getReceiptStoreForSession(key).findLatestReceipt({
-          datasetName: dsCandidateName,
-          workspace: snap.workspace,
-        })
-        const result = await resolved.provider.readDdsContents({
-          ddsName: snap.active_dds.file_name || snap.active_dds.name,
-          pageName: args.page_name ?? null,
-          traceFilter: args.trace_filter ?? null,
-          includeData: args.include_data ?? true,
-          maxPages: args.max_pages ?? 3,
-          maxObjects: args.max_objects ?? 60,
-          maxPoints: args.max_points ?? 20,
-          expectedWorkspace: snap.workspace,
-          expectedReceipt,
-          signal: exec?.signal,
-        })
-        return {
-          ...result,
-          active_dds_referent: snap.active_dds,
-        }
-      },
-    })
-
     const readDdsTool = defineReadTool({
       name: 'ads_read_dds',
       description:
-        'Read bounded contents (pages, plots, traces, markers, equations, listings, and numerical summaries/samples) of a named open or workspace .dds file inside the bound ADS workspace on demand without changing the active document.',
+        'Read bounded contents (pages, plots, axes, trace expressions, markers, equations, listings, and bounded numerical summaries/samples) of a DDS result display. Omit dds_name to read the active DDS captured for this user turn, or pass dds_name to inspect a named open or workspace .dds file without changing the active document.',
       parameters: {
         dds_name: {
           type: 'string',
-          required: true,
-          description: 'DDS name or filename (e.g. "PA_SParam_Results" or "PA_SParam_Results.dds").',
+          description: 'Optional DDS name or filename (e.g. "PA_SParam_Results" or "PA_SParam_Results.dds"). Omit to read the active DDS display.',
         },
         ...ddsReadParams,
       },
@@ -1192,17 +1071,39 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         if (!state.enabled) {
           return { ok: false, reason_code: 'context_capture_disabled' }
         }
+        const hasDdsName = typeof args.dds_name === 'string' && args.dds_name.trim() !== ''
+        const snap = state.turnSnapshot
+        let targetDdsName
+        let receiptCandidateName
+        if (hasDdsName) {
+          targetDdsName = args.dds_name.trim()
+          receiptCandidateName = targetDdsName
+        } else {
+          if (!snap) {
+            return { ok: false, reason_code: 'no_turn_snapshot_captured' }
+          }
+          if (snap.status !== 'connected' || !snap.active_dds) {
+            return {
+              ok: false,
+              status: snap.status,
+              reason_code: snap.active_design ? 'active_document_is_not_dds' : (snap.reason_code ?? 'no_active_dds'),
+            }
+          }
+          targetDdsName = snap.active_dds.file_name || snap.active_dds.name
+          receiptCandidateName = snap.active_dds.default_dataset || snap.active_dds.name
+        }
+
         const resolved = resolveProviderForSession(key)
         if (!resolved.ok || !resolved.provider) {
           return { ok: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
         }
-        const expectedWs = state.turnSnapshot?.workspace ?? null
+        const expectedWs = snap?.workspace ?? null
         const expectedReceipt = getReceiptStoreForSession(key).findLatestReceipt({
-          datasetName: args.dds_name,
+          datasetName: receiptCandidateName,
           workspace: expectedWs,
         })
         const result = await resolved.provider.readDdsContents({
-          ddsName: args.dds_name,
+          ddsName: targetDdsName,
           pageName: args.page_name ?? null,
           traceFilter: args.trace_filter ?? null,
           includeData: args.include_data ?? true,
@@ -1215,7 +1116,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         })
         return {
           ...result,
-          active_document_unchanged: state.turnSnapshot?.active_design ?? state.turnSnapshot?.active_dds ?? null,
+          ...(hasDdsName
+            ? { active_document_unchanged: snap?.active_design ?? snap?.active_dds ?? null }
+            : { active_dds_referent: snap.active_dds }),
         }
       },
     })
@@ -1643,12 +1546,9 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
 
     return [
       statusTool,
-      readActiveTool,
-      readRelatedTool,
-      readActiveLayoutTool,
-      readRelatedLayoutTool,
+      readSchematicTool,
+      readLayoutTool,
       listDdsTool,
-      readActiveDdsTool,
       readDdsTool,
       readDatasetTool,
       proposeEditsTool,
@@ -1700,6 +1600,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     getIndicatorState,
     getBindingKeyForSession,
     getEffectiveActionMode,
+    getAllowApprovedExecutePython,
     setActivePromptSession,
     getCurrentContextText,
     buildTools,
@@ -1764,6 +1665,7 @@ export function apply(ctx, config = {}) {
   registerEffect(() => {
     return registerSafetyGate(ctx, controller.internalCallIds, controller.planStore, {
       getActionMode: () => controller.getEffectiveActionMode(),
+      getAllowApprovedExecutePython: () => controller.getAllowApprovedExecutePython(),
       getBindingKey: (sessionKey) => controller.getBindingKeyForSession(sessionKey),
     })
   }, 'eda-context dispatch approval and safety gate')

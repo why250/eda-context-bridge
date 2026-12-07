@@ -40,5 +40,9 @@
         serverName: '<ADS_SERVER>'
         sessionId: '<ADS_PID>'
         actionMode: 'approved-only'
+        # Optional UDD opt-in: route direct `mcp__*__execute_python` through
+        # native DSH human approval (`{ kind: 'ask' }`) with a code preview
+        # instead of hard-denying it (session controls stay hard-denied):
+        # allowApprovedExecutePython: true
         timeoutMs: 8000
         planTtlMs: 300000

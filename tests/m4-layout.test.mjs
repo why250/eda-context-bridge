@@ -242,23 +242,31 @@ test('dsh-eda-context switches from schematic to layout without rebinding and va
     persistSessionToggles: false,
   })
 
-  assert.ok(registered.has('ads_read_active_layout'))
+  assert.ok(!registered.has('ads_read_active_layout'))
   assert.ok(registered.has('ads_read_layout'))
 
   // Switch active view in ADS to layout -> Turn 2 captures layout without rebinding
   currentView = { library: 'Synth_lib', cell: 'Amp', view: 'layout' }
   await preStep({ agent: { id: 'sess-lay' }, turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
 
+  // Incomplete target design fails cleanly
+  const badTarget = await registered.get('ads_read_layout').execute(
+    { library: 'Synth_lib' },
+    { agent: { id: 'sess-lay' } }
+  )
+  assert.equal(badTarget.ok, false)
+  assert.equal(badTarget.reason_code, 'incomplete_target_design')
+
   // Incomplete bbox coordinates fail cleanly without calling ADS
-  const badBbox = await registered.get('ads_read_active_layout').execute(
+  const badBbox = await registered.get('ads_read_layout').execute(
     { bbox_x1: 0, bbox_y1: 0 },
     { agent: { id: 'sess-lay' } }
   )
   assert.equal(badBbox.ok, false)
   assert.equal(badBbox.reason_code, 'incomplete_bbox_filter')
 
-  // Valid active layout read succeeds
-  const okLay = await registered.get('ads_read_active_layout').execute(
+  // Valid active layout read succeeds (library/cell omitted)
+  const okLay = await registered.get('ads_read_layout').execute(
     { layer_filter: 'cond' },
     { agent: { id: 'sess-lay' } }
   )

@@ -115,6 +115,9 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
   const enabled = pluginConfig.enabled ?? fileCfg.enabled ?? true
   const rawActionMode = pluginConfig.actionMode ?? fileCfg.actionMode ?? 'approved-only'
   const actionMode = rawActionMode === 'read-only' ? 'read-only' : 'approved-only'
+  const allowApprovedExecutePython = Boolean(
+    pluginConfig.allowApprovedExecutePython ?? fileCfg.allowApprovedExecutePython ?? false
+  )
   const planTtlMs = pluginConfig.planTtlMs ?? fileCfg.planTtlMs ?? undefined
 
   return {
@@ -123,6 +126,7 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
     mcpConfigPath,
     timeoutMs,
     actionMode,
+    allowApprovedExecutePython,
     planTtlMs,
     binding: createSessionBinding({
       serverName,

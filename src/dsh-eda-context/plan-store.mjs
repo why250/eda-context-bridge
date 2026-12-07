@@ -307,7 +307,7 @@ export class EditPlanStore {
         reason:
           unresolved.planKind === 'simulation_run'
             ? `EDA Context Bridge gate: session has an unresolved ${unresolved.outcome} simulation outcome (${unresolved.planId}); inspect status via ads_get_simulation_status before another run or mutation.`
-            : `EDA Context Bridge gate: session has an unresolved ${unresolved.outcome} outcome (${unresolved.planId}); inspect the schematic via ads_read_active_schematic or ads_read_schematic to reconcile state before another mutation.`,
+            : `EDA Context Bridge gate: session has an unresolved ${unresolved.outcome} outcome (${unresolved.planId}); inspect the schematic via ads_read_schematic to reconcile state before another mutation.`,
       }
     }
     const executing = this.#hasExecutingFor(sessionKey, record.adsSessionId)

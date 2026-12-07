@@ -483,13 +483,14 @@ test('M6 dsh-eda-context: peer DDS switching, on-demand DDS/dataset reads from s
     persistSessionToggles: false,
   })
 
-  for (const tname of ['ads_list_dds', 'ads_read_active_dds', 'ads_read_dds', 'ads_read_dataset']) {
+  for (const tname of ['ads_list_dds', 'ads_read_dds', 'ads_read_dataset']) {
     assert.ok(registered.has(tname), `Missing tool ${tname}`)
   }
+  assert.ok(!registered.has('ads_read_active_dds'))
 
   // Turn 1: schematic active
   await preStep({ agent: { id: 'sess-m6' }, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
-  const wrongActiveDds = await registered.get('ads_read_active_dds').execute({}, { agent: { id: 'sess-m6' } })
+  const wrongActiveDds = await registered.get('ads_read_dds').execute({}, { agent: { id: 'sess-m6' } })
   assert.equal(wrongActiveDds.ok, false)
   assert.equal(wrongActiveDds.reason_code, 'active_document_is_not_dds')
 
@@ -515,11 +516,11 @@ test('M6 dsh-eda-context: peer DDS switching, on-demand DDS/dataset reads from s
   assert.equal(status.snapshot.active_dds.name, 'PA_SParam')
   assert.ok(contexts.get('eda-context').text().includes('"active_dds"'))
 
-  const wrongActiveSch = await registered.get('ads_read_active_schematic').execute({}, { agent: { id: 'sess-m6' } })
+  const wrongActiveSch = await registered.get('ads_read_schematic').execute({}, { agent: { id: 'sess-m6' } })
   assert.equal(wrongActiveSch.ok, false)
   assert.equal(wrongActiveSch.reason_code, 'active_document_is_dds')
 
-  const okActiveDds = await registered.get('ads_read_active_dds').execute({}, { agent: { id: 'sess-m6' } })
+  const okActiveDds = await registered.get('ads_read_dds').execute({}, { agent: { id: 'sess-m6' } })
   assert.equal(okActiveDds.ok, true)
   assert.equal(okActiveDds.active_dds_referent.name, 'PA_SParam')
 
