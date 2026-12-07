@@ -24,6 +24,84 @@ export function extractPrefixedJson(stdout) {
   throw new Error('Missing EDACTX_JSON payload in execute_python stdout')
 }
 
+const PY_DDS_SIBLING_HELPER = `
+    def _has_sibling_dds():
+        my_pid = int(os.getpid())
+        my_ppid = int(os.getppid())
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                TH32CS_SNAPPROCESS = 0x00000002
+
+                class PROCESSENTRY32W(ctypes.Structure):
+                    _fields_ = [
+                        ("dwSize", wintypes.DWORD),
+                        ("cntUsage", wintypes.DWORD),
+                        ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                        ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD),
+                        ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", wintypes.LONG),
+                        ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", wintypes.WCHAR * 260),
+                    ]
+
+                k32 = ctypes.windll.kernel32
+                snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+                if snap == wintypes.HANDLE(-1).value:
+                    return False
+                procs = []
+                try:
+                    pe = PROCESSENTRY32W()
+                    pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                    if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                        while True:
+                            procs.append((
+                                int(pe.th32ProcessID),
+                                int(pe.th32ParentProcessID),
+                                str(pe.szExeFile).lower(),
+                            ))
+                            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                                break
+                finally:
+                    k32.CloseHandle(snap)
+
+                my_exe = next((exe for pid, _ppid, exe in procs if pid == my_pid), "")
+                parent_exe = next((exe for pid, _ppid, exe in procs if pid == my_ppid), "")
+                if "hpeesofde" not in my_exe and "hpeesofemx" not in parent_exe:
+                    return True
+                return any(ppid == my_ppid and "hpeesofdds" in exe for _pid, ppid, exe in procs)
+            except Exception:
+                return False
+
+        if not os.path.exists("/proc"):
+            return True
+        my_ppid_str = str(my_ppid)
+        try:
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
+                    lp = stat_txt.find("(")
+                    rp = stat_txt.rfind(")")
+                    if lp == -1 or rp == -1:
+                        continue
+                    comm = stat_txt[lp + 1 : rp]
+                    rest = stat_txt[rp + 2 :].split()
+                    ppid = rest[1] if len(rest) > 1 else None
+                    if ppid == my_ppid_str and "hpeesofdds" in comm:
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+`
+
 /**
  * Build the deterministic read-only L0 focus capture Python script.
  * Verified against ADS 2027 (`650`) in M0.
@@ -44,32 +122,16 @@ export function buildL0FocusPythonQuery() {
         s = str(text)
         return s if len(s) <= limit else s[: limit - 3] + "..."
 
-    def _has_sibling_dds():
-        if not os.path.exists("/proc"):
-            return True
-        my_ppid = str(os.getppid())
-        try:
-            for entry in os.scandir("/proc"):
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
-                    lp = stat_txt.find("(")
-                    rp = stat_txt.rfind(")")
-                    if lp == -1 or rp == -1:
-                        continue
-                    comm = stat_txt[lp + 1 : rp]
-                    rest = stat_txt[rp + 2 :].split()
-                    ppid = rest[1] if len(rest) > 1 else None
-                    if ppid == my_ppid and "hpeesofdds" in comm:
-                        return True
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        return False
+${PY_DDS_SIBLING_HELPER}
 
-    def _get_x11_active_win_id():
+    def _get_desktop_active_win_id():
+        if os.name == "nt":
+            try:
+                import ctypes
+                wid = int(ctypes.windll.user32.GetForegroundWindow())
+                return wid if wid > 0 else None
+            except Exception:
+                return None
         if not os.environ.get("DISPLAY") or not shutil.which("xprop"):
             return None
         try:
@@ -109,7 +171,7 @@ export function buildL0FocusPythonQuery() {
     except Exception:
         pass
 
-    x_active_wid = _get_x11_active_win_id()
+    x_active_wid = _get_desktop_active_win_id()
 
     dds_probe = None
     dds_bridge = getattr(app, "dds", None)
@@ -1969,32 +2031,7 @@ finally:
 `
 }
 
-const PY_DDS_DATA_HELPERS = `
-    def _has_sibling_dds():
-        if not os.path.exists("/proc"):
-            return True
-        my_ppid = str(os.getppid())
-        try:
-            for entry in os.scandir("/proc"):
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="ignore")
-                    lp = stat_txt.find("(")
-                    rp = stat_txt.rfind(")")
-                    if lp == -1 or rp == -1:
-                        continue
-                    comm = stat_txt[lp + 1 : rp]
-                    rest = stat_txt[rp + 2 :].split()
-                    ppid = rest[1] if len(rest) > 1 else None
-                    if ppid == my_ppid and "hpeesofdds" in comm:
-                        return True
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        return False
-`
+const PY_DDS_DATA_HELPERS = PY_DDS_SIBLING_HELPER
 
 /**
  * Build a deterministic, read-only query listing opened DDS windows and
@@ -3423,32 +3460,59 @@ const PY_SIMULATION_HELPERS = `
 
     def _terminate_run_process(entry):
         import signal
+        import subprocess
         proc = entry.get("proc")
         if proc is None:
             return
         try:
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except Exception:
+                if os.name == "nt":
                     try:
                         proc.terminate()
                     except Exception:
                         pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
                     try:
-                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=2.0)
                     except Exception:
                         try:
-                            proc.kill()
+                            subprocess.run(
+                                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=3.0,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                            )
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except Exception:
+                        try:
+                            proc.terminate()
                         except Exception:
                             pass
                     try:
-                        proc.wait(timeout=1.0)
+                        proc.wait(timeout=2.0)
                     except Exception:
-                        pass
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
         finally:
             lf = entry.get("log_fh")
             if lf is not None:
@@ -3695,10 +3759,11 @@ const PY_SIMULATION_HELPERS = `
     def _resolve_simulator_bin_and_env(data_dir=None):
         from keysight.edatoolbox import ads as _edatb_ads
         sim_obj = _edatb_ads.CircuitSimulator()
+        sim_name = "hpeesofsim.exe" if os.name == "nt" else "hpeesofsim"
         if getattr(sim_obj, "hpeesofsim_path", None):
             sim_bin = Path(str(sim_obj.hpeesofsim_path))
         elif getattr(sim_obj, "hpeesof_dir", None):
-            sim_bin = Path(str(sim_obj.hpeesof_dir)) / "bin" / "hpeesofsim"
+            sim_bin = Path(str(sim_obj.hpeesof_dir)) / "bin" / sim_name
         else:
             raise RuntimeError("CircuitSimulator missing hpeesof_dir")
         sim_env = dict(getattr(sim_obj, "_env", os.environ))
@@ -4124,14 +4189,20 @@ ${PY_SIMULATION_HELPERS}
     started_mono = time.monotonic()
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(run_work),
-            env=sim_env,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        popen_kwargs = {
+            "cwd": str(run_work),
+            "env": sim_env,
+            "stdout": log_fh,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     except Exception as exc:
         try:
             log_fh.close()
