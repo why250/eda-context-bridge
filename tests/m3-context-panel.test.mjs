@@ -303,6 +303,34 @@ test('DSH 0.2.1 single-call ctx.tools.execute fallback works and preserves inter
     signal: new AbortController().signal,
   })
   assert.equal(denied.isError, true)
+
+  // Verify real `@deepseek-ai/dsh-mcp-client` `value: { content: [{ type: 'text', text }] }` envelope unwraps cleanly!
+  tools.set('mcp__ads_single__list_sessions', {
+    execute: async () => ({
+      content: [{ type: 'text', text: JSON.stringify({ active: 91, mode: 'remote', sessions: [{ id: 91, pid: 91, workspace_name: 'Single_wrk' }] }) }],
+    }),
+  })
+  tools.set('mcp__ads_single__execute_python', {
+    execute: async () => ({
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          success: true,
+          stdout: probeOut({
+            kind: 'connected',
+            workspace: 'Single_wrk',
+            active_design: { library: 'Single_lib', cell: 'Wrapped_Cell', view: 'schematic' },
+            selection_status: 'known',
+            selection: [],
+            selection_truncated: false,
+          }),
+        }),
+      }],
+    }),
+  })
+  const wrappedSnap = await controller.captureForTurn({ sessionKey: 's1', turn: 2 })
+  assert.equal(wrappedSnap.status, 'connected')
+  assert.equal(wrappedSnap.active_design.cell, 'Wrapped_Cell')
 })
 
 test('M3 client.js registers sidebar tab and session header indicator cleanly on __ModuleLoader__', () => {

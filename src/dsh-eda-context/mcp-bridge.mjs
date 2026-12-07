@@ -146,6 +146,12 @@ function normalizeDshToolEntry(entry, fullName) {
     throw new Error(`DSH tool ${fullName} failed: ${entry.error.message}`)
   }
   if (entry.value && typeof entry.value === 'object') {
+    if (entry.value.structuredContent && typeof entry.value.structuredContent === 'object') {
+      return { structuredContent: entry.value.structuredContent, isError: Boolean(entry.isError) }
+    }
+    if (Array.isArray(entry.value.content)) {
+      return { content: entry.value.content, isError: Boolean(entry.isError) }
+    }
     return { structuredContent: entry.value, isError: Boolean(entry.isError) }
   }
   if (typeof entry.value === 'string') {
