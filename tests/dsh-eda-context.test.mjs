@@ -442,6 +442,10 @@ test('resolveProjectBindingConfig discovers single ADS server from .mcp.json and
     assert.equal(res.binding.sessionId, '7777')
     assert.equal(res.binding.workspace, 'Synth_wrk')
     assert.equal(res.timeoutMs, 4500)
+    assert.equal(res.allowDangerFullAccess, false)
+
+    const resOptIn = resolveProjectBindingConfig(tmp, { allowDangerFullAccess: true })
+    assert.equal(resOptIn.allowDangerFullAccess, true)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

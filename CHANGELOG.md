@@ -8,8 +8,9 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 - **Consolidated Model-Visible Read Tool Surface (15 -> 12 tools, `src/dsh-eda-context/index.mjs`):**
   - Merged `ads_read_active_schematic` + `ads_read_schematic` into `ads_read_schematic` (omit `library`/`cell` for the active turn schematic, or pass both for another cellview), `ads_read_active_layout` + `ads_read_layout` into `ads_read_layout`, and `ads_read_active_dds` + `ads_read_dds` into `ads_read_dds` (omit `dds_name` for the active DDS display).
   - Clarified `ads_list_dds`, `EDA_CONTEXT_POLICY`, and `RAW_ADS_PYTHON_DENY_REASON` so models discover `data/*.ds` simulation datasets via `ads_list_dds`.
-- **Opt-In Human-Approved `execute_python` Gate (`allowApprovedExecutePython`):**
+- **Opt-In Human-Approved `execute_python` Gate (`allowApprovedExecutePython`) & `danger-full-access` Linkage (`allowDangerFullAccess`):**
   - Added `allowApprovedExecutePython` (default `false`) in `src/dsh-eda-context/safety-gate.mjs` / `mcp-bridge.mjs` / `index.mjs`. When enabled under `actionMode: 'approved-only'`, direct main-agent `mcp__*__execute_python` calls pause at a native DSH `{ kind: 'ask' }` code-preview approval prompt enforced by monotonic `ctx.tools.guard`, while `connect_session`, `disconnect_session`, `start_local_session`, nested `run_code`, and `subagent` calls remain hard-denied.
+  - Added `allowDangerFullAccess` (default `false`): ONLY when explicitly enabled in project/session config AND the live DSH session is actively running under the `danger-full-access` permission preset (`approval: never`), the dispatch gate and monotonic guard auto-allow direct `execute_python`, native/unrestricted tools, and bounded action execution without prompting (while keeping `connect_session`/`disconnect_session`/`start_local_session` denied). Default `approved-only` / `workspace-write` and `read-only` sessions remain strictly fail-closed.
 
 ### Added
 - **Windows Remote ADS 2027 Server Support (`src/provider-ads/queries.mjs`):**

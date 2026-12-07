@@ -44,5 +44,10 @@
         # native DSH human approval (`{ kind: 'ask' }`) with a code preview
         # instead of hard-denying it (session controls stay hard-denied):
         # allowApprovedExecutePython: true
+        # Optional self-risk personal opt-in: ONLY when combined with DSH's live
+        # `danger-full-access` permission preset (`approval: never`), auto-allow
+        # direct `execute_python` and unrestricted native tools without prompting
+        # (workspace-write / read-only remain fail-closed):
+        # allowDangerFullAccess: true
         timeoutMs: 8000
         planTtlMs: 300000

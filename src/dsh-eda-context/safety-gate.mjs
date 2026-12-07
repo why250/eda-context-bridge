@@ -130,11 +130,81 @@ function isNestedPtcExecution(exec) {
   return exec?.parent !== undefined && exec?.parent !== null
 }
 
-function isApprovedExecutePythonEnabled(options, actionMode) {
+function optionalService(ctx, serviceName) {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    return ctx.get(serviceName)
+  }
+  return ctx[serviceName]
+}
+
+function isApprovedExecutePythonEnabled(options, actionMode, sessionKey) {
   if (actionMode !== 'approved-only') return false
   return typeof options.getAllowApprovedExecutePython === 'function'
-    ? Boolean(options.getAllowApprovedExecutePython())
+    ? Boolean(options.getAllowApprovedExecutePython(sessionKey))
     : Boolean(options.allowApprovedExecutePython)
+}
+
+function isAllowDangerFullAccessEnabled(options, actionMode, sessionKey) {
+  if (actionMode !== 'approved-only') return false
+  return typeof options.getAllowDangerFullAccess === 'function'
+    ? Boolean(options.getAllowDangerFullAccess(sessionKey))
+    : Boolean(options.allowDangerFullAccess)
+}
+
+/**
+ * Detect whether the live DSH session is actively running under the
+ * `danger-full-access` permission preset (`approval: never`). Fails closed
+ * (`false`) whenever the live session or host permission services are absent.
+ * @param {object} exec
+ * @param {object} [options]
+ * @returns {boolean}
+ */
+export function isLiveDangerFullAccessSession(exec, options = {}) {
+  if (typeof options.isDangerFullAccessSession === 'function') {
+    try {
+      return Boolean(options.isDangerFullAccessSession(exec))
+    } catch {
+      return false
+    }
+  }
+  const ctx = options.ctx
+  const session = exec?.agent?.session
+  if (!ctx || !session) return false
+
+  const permissionPresets = optionalService(ctx, 'permissionPresets')
+  const approval = optionalService(ctx, 'approval')
+  if (typeof permissionPresets?.current === 'function') {
+    try {
+      if (permissionPresets.current(session) !== 'danger-full-access') {
+        return false
+      }
+      if (typeof approval?.effectivePolicy === 'function' && approval.effectivePolicy(session) !== 'never') {
+        return false
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const sandboxPolicy = optionalService(ctx, 'sandboxPolicy')
+  if (typeof sandboxPolicy?.resolve === 'function' && typeof approval?.effectivePolicy === 'function') {
+    try {
+      const resolved = sandboxPolicy.resolve({ session })
+      return resolved?.mode === 'danger-full-access' && approval.effectivePolicy(session) === 'never'
+    } catch {
+      return false
+    }
+  }
+
+  return false
+}
+
+function isDangerFullAccessBypass(exec, options = {}, actionMode) {
+  const sessionKey = sessionKeyFromAgent(exec?.agent)
+  if (!isAllowDangerFullAccessEnabled(options, actionMode, sessionKey)) return false
+  return isLiveDangerFullAccessSession(exec, options)
 }
 
 function formatExecutePythonApprovalPrompt(exec) {
@@ -163,53 +233,57 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
     return null
   }
 
+  const sessionKey = sessionKeyFromAgent(exec.agent)
   const actionMode = typeof options.getActionMode === 'function'
-    ? options.getActionMode()
+    ? options.getActionMode(sessionKey)
     : (options.actionMode ?? 'approved-only')
-  const allowApprovedPy = isApprovedExecutePythonEnabled(options, actionMode)
+  const allowApprovedPy = isApprovedExecutePythonEnabled(options, actionMode, sessionKey)
+  const dangerBypass = isDangerFullAccessBypass(exec, options, actionMode)
   const isDirectExecutePython = ADS_MCP_EXECUTE_PYTHON_RE.test(exec.name)
 
   if (ADS_MCP_SESSION_CONTROL_RE.test(exec.name)) {
     return { kind: 'deny', reason: RAW_ADS_PYTHON_DENY_REASON }
   }
-  if (isDirectExecutePython && !allowApprovedPy) {
+  if (isDirectExecutePython && !allowApprovedPy && !dangerBypass) {
     return { kind: 'deny', reason: RAW_ADS_PYTHON_DENY_REASON }
   }
 
   if (actionMode === 'approved-only') {
-    if (isDirectExecutePython) {
-      if (isNestedPtcExecution(exec)) {
-        return {
-          kind: 'deny',
-          reason: `EDA Context Bridge gate: nested programmatic invocation of "${exec.name}" inside run_code is denied.`,
+    if (!dangerBypass) {
+      if (isDirectExecutePython) {
+        if (isNestedPtcExecution(exec)) {
+          return {
+            kind: 'deny',
+            reason: `EDA Context Bridge gate: nested programmatic invocation of "${exec.name}" inside run_code is denied.`,
+          }
         }
-      }
-      if (isSubagentExecution(exec)) {
-        return {
-          kind: 'deny',
-          reason: `EDA Context Bridge gate: delegated subagents cannot invoke "${exec.name}".`,
+        if (isSubagentExecution(exec)) {
+          return {
+            kind: 'deny',
+            reason: `EDA Context Bridge gate: delegated subagents cannot invoke "${exec.name}".`,
+          }
         }
-      }
-    } else if (MCP_TOOL_RE.test(exec.name)) {
-      const match = MCP_TOOL_RE.exec(exec.name)
-      const suffix = match?.[1] ?? ''
-      if (!ALLOWED_READ_ONLY_MCP_SUFFIXES.has(suffix)) {
+      } else if (MCP_TOOL_RE.test(exec.name)) {
+        const match = MCP_TOOL_RE.exec(exec.name)
+        const suffix = match?.[1] ?? ''
+        if (!ALLOWED_READ_ONLY_MCP_SUFFIXES.has(suffix)) {
+          return {
+            kind: 'deny',
+            reason: `EDA Context Bridge gate: direct MCP tool "${exec.name}" is disabled in the restricted approved-only EDA profile.`,
+          }
+        }
+      } else if (exec.name.startsWith('mcp__')) {
         return {
           kind: 'deny',
           reason: `EDA Context Bridge gate: direct MCP tool "${exec.name}" is disabled in the restricted approved-only EDA profile.`,
         }
       }
-    } else if (exec.name.startsWith('mcp__')) {
-      return {
-        kind: 'deny',
-        reason: `EDA Context Bridge gate: direct MCP tool "${exec.name}" is disabled in the restricted approved-only EDA profile.`,
-      }
-    }
 
-    if (UNMEDIATED_ACTION_BYPASS_TOOLS.has(exec.name)) {
-      return {
-        kind: 'deny',
-        reason: `${UNMEDIATED_PROFILE_DENY_REASON} Blocked tool: "${exec.name}".`,
+      if (UNMEDIATED_ACTION_BYPASS_TOOLS.has(exec.name)) {
+        return {
+          kind: 'deny',
+          reason: `${UNMEDIATED_PROFILE_DENY_REASON} Blocked tool: "${exec.name}".`,
+        }
       }
     }
   } else {
@@ -227,7 +301,7 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
     }
   }
 
-  if (isProtectedMutationCall(exec)) {
+  if (isProtectedMutationCall(exec) && !dangerBypass) {
     if (isNestedPtcExecution(exec)) {
       return {
         kind: 'deny',
@@ -285,9 +359,16 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null, 
   const denied = checkBaseDenials(exec, internalCallIds, planStore, options)
   if (denied) return denied
 
+  const sessionKey = sessionKeyFromAgent(exec?.agent)
+  const actionMode = typeof options.getActionMode === 'function'
+    ? options.getActionMode(sessionKey)
+    : (options.actionMode ?? 'approved-only')
+  if (isDangerFullAccessBypass(exec, options, actionMode)) {
+    return null
+  }
+
   if (PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name)) {
     const args = parseExecArgs(exec.arguments)
-    const sessionKey = sessionKeyFromAgent(exec.agent)
     const currentBindingKey = typeof options.getBindingKey === 'function'
       ? options.getBindingKey(sessionKey)
       : null
@@ -323,10 +404,7 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null, 
     }
   }
 
-  const actionMode = typeof options.getActionMode === 'function'
-    ? options.getActionMode()
-    : (options.actionMode ?? 'approved-only')
-  if (ADS_MCP_EXECUTE_PYTHON_RE.test(exec?.name) && isApprovedExecutePythonEnabled(options, actionMode)) {
+  if (ADS_MCP_EXECUTE_PYTHON_RE.test(exec?.name) && isApprovedExecutePythonEnabled(options, actionMode, sessionKey)) {
     const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
     if (tokenKey && options.askedTokens) {
       options.askedTokens.add(tokenKey)
@@ -355,10 +433,16 @@ export function createMonotonicToolGuard(internalCallIds, planStore = null, opti
     if (denied) {
       return { reason: denied.reason, info: { name: 'EdaGateError', code: 'EDA_GATE_DENIED' } }
     }
+    const sessionKey = sessionKeyFromAgent(exec?.agent)
+    const actionMode = typeof options.getActionMode === 'function'
+      ? options.getActionMode(sessionKey)
+      : (options.actionMode ?? 'approved-only')
+    const dangerBypass = isDangerFullAccessBypass(exec, options, actionMode)
     const requiresApproval =
-      PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name) ||
-      isSimulationCancelCall(exec) ||
-      ADS_MCP_EXECUTE_PYTHON_RE.test(exec?.name)
+      !dangerBypass &&
+      (PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name) ||
+        isSimulationCancelCall(exec) ||
+        ADS_MCP_EXECUTE_PYTHON_RE.test(exec?.name))
     if (requiresApproval && options.askedTokens) {
       const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
       if (!tokenKey || !options.askedTokens.has(tokenKey)) {
@@ -378,7 +462,7 @@ export const decideReadOnlyGate = decideToolDispatchGate
 export function registerSafetyGate(ctx, internalCallIds, planStore = null, options = {}) {
   if (typeof ctx?.on !== 'function') return undefined
   const askedTokens = options.askedTokens ?? new Set()
-  const gateOpts = { ...options, askedTokens }
+  const gateOpts = { ctx, ...options, askedTokens }
   const disposers = []
 
   const dPre = ctx.on(

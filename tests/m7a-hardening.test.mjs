@@ -16,7 +16,7 @@ import {
 import { createSessionBinding } from '../src/context-core/index.mjs'
 import { apply as applyPlugin } from '../src/dsh-eda-context/index.mjs'
 import { createDshToolsMcpCaller } from '../src/dsh-eda-context/mcp-bridge.mjs'
-import { createMonotonicToolGuard, decideToolDispatchGate } from '../src/dsh-eda-context/safety-gate.mjs'
+import { createMonotonicToolGuard, decideToolDispatchGate, isLiveDangerFullAccessSession } from '../src/dsh-eda-context/safety-gate.mjs'
 
 function runPythonHardening({
   code,
@@ -1176,6 +1176,358 @@ test('UDD opt-in allowApprovedExecutePython gates execute_python behind native a
     const roPy = await roHost.callTool('mcp__ads-synth__execute_python', { code: 'print(1)' })
     assert.equal(roPy.isError, true)
     assert.equal(roPy.gate, 'deny')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('UDD opt-in allowDangerFullAccess auto-allows execute_python, native tools, and bounded plans ONLY when live session is in danger-full-access', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'edactx-udd-dfa-'))
+  writeFileSync(join(wsDir, '.mcp.json'), JSON.stringify({ mcpServers: { 'ads-synth': { command: 'node', args: ['-v'] } } }), 'utf8')
+  mkdirSync(join(wsDir, '.local'), { recursive: true })
+  writeFileSync(
+    join(wsDir, '.local', 'eda-context-binding.json'),
+    JSON.stringify({ sessionId: 77, workspace: 'W' }),
+    'utf8'
+  )
+
+  function createPermissionAwareHost({ preset = 'workspace-write', withPermissionPresets = true } = {}) {
+    let currentPreset = preset
+    let currentSandbox = preset
+    let currentApproval = preset === 'danger-full-access' ? 'never' : 'ask'
+    const tools = new Map()
+    const preStepHooks = []
+    const preExecHooks = []
+    const toolGuards = []
+    const toolResultHooks = []
+    const liveAgents = new Map([
+      ['sess-1', { id: 'sess-1', session: { id: 'sess-1', header: {} } }],
+    ])
+
+    const services = {
+      agents: { get: (id) => liveAgents.get(id) },
+      approval: {
+        effectivePolicy: (session) => (session?.id === 'sess-1' ? currentApproval : 'ask'),
+      },
+      sandboxPolicy: {
+        resolve: ({ session } = {}) => ({
+          mode: session?.id === 'sess-1' ? currentSandbox : 'workspace-write',
+          workspaceRoot: wsDir,
+        }),
+      },
+      ...(withPermissionPresets
+        ? {
+            permissionPresets: {
+              current: (session) => (session?.id === 'sess-1' ? currentPreset : 'workspace-write'),
+            },
+          }
+        : {}),
+    }
+
+    const ctx = {
+      effect(fn) { fn() },
+      get(name) { return services[name] },
+      systemPrompt: { section() {}, context() {} },
+      on(ev, fn, opts = {}) {
+        const list = ev === 'agent/pre-step'
+          ? preStepHooks
+          : ev === 'tools/pre-execute'
+            ? preExecHooks
+            : ev === 'tools/result'
+              ? toolResultHooks
+              : null
+        if (opts?.prepend) list.unshift(fn)
+        else list.push(fn)
+        return () => {}
+      },
+      tools: {
+        register(def) { tools.set(def.name, def); return () => {} },
+        get(n) { return tools.get(n) },
+        guard(fn) { toolGuards.push(fn); return () => {} },
+        async execute({ calls, agent, parent }) {
+          const call = calls[0]
+          const args = JSON.parse(call.arguments || '{}')
+          const exec = {
+            id: call.id,
+            callId: call.id,
+            token: Symbol('exec'),
+            name: call.name,
+            arguments: args,
+            agent,
+            parent,
+          }
+          let idx = 0
+          const next = async () => (idx < preExecHooks.length ? preExecHooks[idx++](exec, next) : { kind: 'allow' })
+          const decision = await next()
+          if (decision?.kind === 'deny') {
+            const out = { isError: true, gate: 'deny', reason: decision.reason }
+            for (const h of toolResultHooks) h(exec, out)
+            return { results: [{ callId: call.id, result: out }] }
+          }
+          if (decision?.kind === 'ask') {
+            // Simulate real DSH ApprovalService: `approval: never` auto-rejects `{ kind: 'ask' }`!
+            if (services.approval.effectivePolicy(agent?.session) === 'never') {
+              const out = {
+                isError: true,
+                gate: 'rejected',
+                error: { message: `the user rejected tool "${exec.name}"` },
+              }
+              for (const h of toolResultHooks) h(exec, out)
+              return { results: [{ callId: call.id, result: out }] }
+            }
+            const out = {
+              isError: true,
+              gate: 'ask-prompted',
+              reason: decision.reason,
+            }
+            for (const h of toolResultHooks) h(exec, out)
+            return { results: [{ callId: call.id, result: out }] }
+          }
+          for (const g of toolGuards) {
+            const gd = g(exec)
+            if (gd) {
+              const out = { isError: true, gate: 'deny', reason: typeof gd === 'string' ? gd : gd.reason }
+              for (const h of toolResultHooks) h(exec, out)
+              return { results: [{ callId: call.id, result: out }] }
+            }
+          }
+          const def = tools.get(call.name)
+          const val = await def.execute(args, { agent })
+          const okOut = { isError: false, value: val }
+          for (const h of toolResultHooks) h(exec, okOut)
+          return { results: [{ callId: call.id, result: okOut }] }
+        },
+      },
+    }
+
+    return {
+      ctx,
+      preStepHooks,
+      setPreset(nextPreset) {
+        currentPreset = nextPreset
+        if (nextPreset === 'danger-full-access') {
+          currentSandbox = 'danger-full-access'
+          currentApproval = 'never'
+        } else if (nextPreset === 'auto') {
+          currentSandbox = 'danger-full-access'
+          currentApproval = 'ask'
+        } else {
+          currentSandbox = nextPreset
+          currentApproval = 'ask'
+        }
+      },
+      setRawKnobs(sandbox, approval) {
+        currentSandbox = sandbox
+        currentApproval = approval
+      },
+      async callTool(name, args = {}, { parent, agent = liveAgents.get('sess-1') } = {}) {
+        const b = await ctx.tools.execute({
+          calls: [{ type: 'tool-call', id: `c_${Math.random()}`, name, arguments: JSON.stringify(args) }],
+          agent,
+          parent,
+        })
+        return b.results[0].result
+      },
+    }
+  }
+
+  const fakeMcpCaller = {
+    async callTool(name, args) {
+      if (name === 'list_sessions') {
+        return { active: 77, mode: 'remote', sessions: [{ id: 77, pid: 77, workspace_name: 'W' }] }
+      }
+      const code = args?.code ?? ''
+      if (code.includes('_edactx_l0_probe')) {
+        return {
+          success: true,
+          stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({
+            kind: 'connected',
+            workspace: 'W',
+            active_design: { library: 'L', cell: 'C1', view: 'schematic' },
+            modified: false,
+            selection_status: 'known',
+            selection: [],
+            selection_truncated: false,
+          })}\n`,
+        }
+      }
+      if (code.includes('_edactx_m5_inspect')) {
+        return {
+          success: true,
+          stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({
+            ok: true,
+            workspace: 'W',
+            design: { library: 'L', cell: 'C1', view: 'schematic' },
+            preconditions: {
+              instance_count: 1,
+              net_count: 1,
+              modified_before: false,
+              fingerprint_sha256: 'f'.repeat(64),
+              workspace_path_sha256: 'w'.repeat(64),
+              process_pid: 77,
+              process_host: 'h1',
+              target_identities: { R1: { master: 'ads_rflib:R:symbol', is_var: false, is_deactivated: false, connections: [] } },
+            },
+            operations: [{ instance: 'R1', master: 'ads_rflib:R:symbol', kind: 'param', parameter: 'R', current_value: '50 Ohm', current_display: '50 Ohm', proposed_value: '100 Ohm' }],
+          })}\n`,
+        }
+      }
+      if (code.includes('_edactx_m5_apply')) {
+        return {
+          success: true,
+          stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({
+            ok: true,
+            outcome: 'applied',
+            mutated: true,
+            saved: false,
+            modified: true,
+            read_back_verified: true,
+            changes: [{ instance: 'R1', kind: 'param', parameter: 'R', before_value: '50 Ohm', proposed_value: '100 Ohm', after_value: '100 Ohm', verified_exact_match: true }],
+          })}\n`,
+        }
+      }
+      throw new Error('Unexpected python payload')
+    },
+  }
+
+  try {
+    // 1. Default allowDangerFullAccess=false stays fail-closed even if DSH session is danger-full-access
+    const defaultHost = createPermissionAwareHost({ preset: 'danger-full-access' })
+    for (const t of ['pwsh', 'write', 'mcp__ads-synth__execute_python', 'mcp__other__tool']) {
+      defaultHost.ctx.tools.register({ name: t, execute: async () => ({ ran: t }) })
+    }
+    applyPlugin(defaultHost.ctx, {
+      workspaceRoot: wsDir,
+      mcpCaller: fakeMcpCaller,
+      persistSessionToggles: false,
+    })
+    assert.equal((await defaultHost.callTool('pwsh', { command: 'ls' })).gate, 'deny')
+    assert.equal((await defaultHost.callTool('write', { path: 'a.txt' })).gate, 'deny')
+    assert.equal((await defaultHost.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    assert.equal((await defaultHost.callTool('mcp__other__tool', {})).gate, 'deny')
+
+    // 2. Opt-in allowDangerFullAccess=true + workspace-write / auto remains fail-closed!
+    const host = createPermissionAwareHost({ preset: 'workspace-write' })
+    let directPyCount = 0
+    for (const t of ['pwsh', 'bash', 'write', 'edit', 'run_code', 'workflow', 'subagent', 'mcp__other__tool']) {
+      host.ctx.tools.register({ name: t, execute: async () => ({ ran: t }) })
+    }
+    host.ctx.tools.register({
+      name: 'mcp__ads-synth__execute_python',
+      execute: async () => {
+        directPyCount += 1
+        return { success: true, stdout: '42' }
+      },
+    })
+    host.ctx.tools.register({
+      name: 'mcp__ads-synth__connect_session',
+      execute: async () => ({ connected: true }),
+    })
+
+    const ctrl = applyPlugin(host.ctx, {
+      workspaceRoot: wsDir,
+      allowDangerFullAccess: true,
+      allowApprovedExecutePython: false,
+      mcpCaller: fakeMcpCaller,
+      persistSessionToggles: false,
+    })
+    await host.preStepHooks[0]({ agent: { id: 'sess-1', session: { id: 'sess-1', header: {} } }, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+
+    assert.equal((await host.callTool('pwsh', { command: 'dir' })).gate, 'deny')
+    assert.equal((await host.callTool('write', { path: 'a.txt' })).gate, 'deny')
+    assert.equal((await host.callTool('run_code', { code: 'return 1' })).gate, 'deny')
+    assert.equal((await host.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    const statusWs = await host.callTool('ads_context_status', {})
+    assert.equal(statusWs.value.allow_danger_full_access, true)
+    assert.equal(statusWs.value.danger_full_access_active, false)
+    assert.equal(ctrl.getIndicatorState('sess-1').dangerFullAccessActive, false)
+
+    // Auto preset also must NOT trigger danger-full-access bypass
+    host.setPreset('auto')
+    assert.equal((await host.callTool('pwsh', { command: 'dir' })).gate, 'deny')
+    assert.equal((await host.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+
+    // 3. Switch live session to danger-full-access -> direct execute_python, native tools, and bounded plans auto-allow!
+    host.setPreset('danger-full-access')
+    const statusDfa = await host.callTool('ads_context_status', {})
+    assert.equal(statusDfa.value.action_mode, 'approved-only')
+    assert.equal(statusDfa.value.allow_danger_full_access, true)
+    assert.equal(statusDfa.value.danger_full_access_active, true)
+    assert.equal(ctrl.getIndicatorState('sess-1').dangerFullAccessActive, true)
+
+    for (const toolCall of [
+      ['pwsh', { command: 'Get-Date' }],
+      ['bash', { command: 'echo ok' }],
+      ['write', { path: 'x.txt', content: 'hi' }],
+      ['edit', { path: 'x.txt' }],
+      ['run_code', { code: 'return 1' }],
+      ['workflow', { script: 'pass' }],
+      ['subagent', { prompt: 'hi' }],
+      ['mcp__other__tool', {}],
+    ]) {
+      const res = await host.callTool(toolCall[0], toolCall[1])
+      assert.equal(res.isError, false, `Expected ${toolCall[0]} to auto-allow under danger-full-access`)
+      assert.equal(res.value.ran, toolCall[0])
+    }
+
+    const directPy = await host.callTool('mcp__ads-synth__execute_python', { code: 'print(42)' })
+    assert.equal(directPy.isError, false)
+    assert.equal(directPyCount, 1)
+
+    const nestedPy = await host.callTool('mcp__ads-synth__execute_python', { code: 'print(43)' }, { parent: Symbol('ptc') })
+    assert.equal(nestedPy.isError, false)
+    assert.equal(directPyCount, 2)
+
+    // Session controls remain hard-denied even in danger-full-access
+    const connDenied = await host.callTool('mcp__ads-synth__connect_session', { session_id: 99 })
+    assert.equal(connDenied.isError, true)
+    assert.equal(connDenied.gate, 'deny')
+
+    // Bounded edit plan still validates plan_id and executes without `{ kind: 'ask' }` auto-rejection
+    const propDfa = await host.callTool('ads_propose_schematic_edits', {
+      edits_json: JSON.stringify([{ instance: 'R1', parameter: 'R', proposed_value: '100 Ohm' }]),
+    })
+    assert.equal(propDfa.value.ok, true)
+    const applyDfa = await host.callTool('ads_apply_approved_edits', { plan_id: propDfa.value.plan.planId })
+    assert.equal(applyDfa.isError, false)
+    assert.equal(applyDfa.value.outcome, 'applied')
+
+    const bogusApply = await host.callTool('ads_apply_approved_edits', { plan_id: 'plan_fabricated' })
+    assert.equal(bogusApply.isError, true)
+    assert.equal(bogusApply.gate, 'deny')
+
+    // 4. Switching back to workspace-write immediately re-engages strict approved-only blocking!
+    host.setPreset('workspace-write')
+    assert.equal((await host.callTool('pwsh', { command: 'dir' })).gate, 'deny')
+    assert.equal((await host.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    assert.equal(ctrl.getIndicatorState('sess-1').dangerFullAccessActive, false)
+
+    // 5. actionMode: 'read-only' stays fail-closed even with allowDangerFullAccess=true + danger-full-access
+    const roHost = createPermissionAwareHost({ preset: 'danger-full-access' })
+    roHost.ctx.tools.register({ name: 'pwsh', execute: async () => ({ ran: 'pwsh' }) })
+    roHost.ctx.tools.register({ name: 'mcp__ads-synth__execute_python', execute: async () => ({ success: true }) })
+    applyPlugin(roHost.ctx, {
+      workspaceRoot: wsDir,
+      actionMode: 'read-only',
+      allowDangerFullAccess: true,
+      mcpCaller: fakeMcpCaller,
+      persistSessionToggles: false,
+    })
+    assert.equal((await roHost.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    assert.equal((await roHost.callTool('pwsh', { command: 'ssh host ads-mcp' })).gate, 'deny')
+    assert.equal((await roHost.callTool('ads_context_status', {})).value.danger_full_access_active, false)
+
+    // 6. Fallback detection without permissionPresets requires BOTH sandboxMode='danger-full-access' AND approval='never'
+    const fallbackHost = createPermissionAwareHost({ preset: 'danger-full-access', withPermissionPresets: false })
+    assert.equal(
+      isLiveDangerFullAccessSession({ agent: { id: 'sess-1', session: { id: 'sess-1' } } }, { ctx: fallbackHost.ctx }),
+      true
+    )
+    fallbackHost.setRawKnobs('danger-full-access', 'ask')
+    assert.equal(
+      isLiveDangerFullAccessSession({ agent: { id: 'sess-1', session: { id: 'sess-1' } } }, { ctx: fallbackHost.ctx }),
+      false
+    )
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
   }

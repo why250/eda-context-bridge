@@ -118,6 +118,9 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
   const allowApprovedExecutePython = Boolean(
     pluginConfig.allowApprovedExecutePython ?? fileCfg.allowApprovedExecutePython ?? false
   )
+  const allowDangerFullAccess = Boolean(
+    pluginConfig.allowDangerFullAccess ?? fileCfg.allowDangerFullAccess ?? false
+  )
   const planTtlMs = pluginConfig.planTtlMs ?? fileCfg.planTtlMs ?? undefined
 
   return {
@@ -127,6 +130,7 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
     timeoutMs,
     actionMode,
     allowApprovedExecutePython,
+    allowDangerFullAccess,
     planTtlMs,
     binding: createSessionBinding({
       serverName,

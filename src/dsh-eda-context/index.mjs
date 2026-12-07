@@ -31,7 +31,7 @@ import {
   MAX_PLAN_OPERATIONS,
 } from './plan-store.mjs'
 import { RunReceiptStore } from './receipt-store.mjs'
-import { registerSafetyGate } from './safety-gate.mjs'
+import { isLiveDangerFullAccessSession, registerSafetyGate } from './safety-gate.mjs'
 import { defineReadTool } from './tool-helper.mjs'
 import { registerWebRoutes } from './web-routes.mjs'
 
@@ -42,7 +42,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_schematic (omit library/cell for the active schematic, or pass library/cell for a child/sibling cell), ads_read_layout (omit library/cell for the active layout, with optional bbox, layer_filter, or net_filter), or ads_read_dds (omit dds_name for the active DDS, or pass dds_name for another .dds file); never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To discover or list available .ds simulation datasets (in data/) and .dds files in the bound workspace, call ads_list_dds first. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples; when comparing before/after results, use identical metric_variable, condition_json, representation, reference_mode, cutoff_drop_db, and interp parameters and state each dataset\'s provenance_association. Reading another cell, DDS, or dataset in the bound workspace on demand does not change the active document or index the whole workspace. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and immediately call ads_apply_approved_edits with that plan_id (do NOT ask separately via ask_user_question first, because DSH presents the native interactive approval prompt on ads_apply_approved_edits); never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and immediately call ads_run_approved_simulation with that plan_id so DSH holds execution for separate native approval; if proposing edits or simulations returns active_document_is_dds, inform the engineer to focus the schematic window in ADS for the next turn. Poll long runs or reconcile unknown launch/edit outcomes with ads_get_simulation_status / ads_read_schematic instead of retrying blindly. Prefer the bounded ads_* tools for standard operations; only invoke execute_python (when enabled behind user approval) for specialized ADS queries not covered by the built-in tools, and never call connect_session, disconnect_session, or start_local_session.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_schematic (omit library/cell for the active schematic, or pass library/cell for a child/sibling cell), ads_read_layout (omit library/cell for the active layout, with optional bbox, layer_filter, or net_filter), or ads_read_dds (omit dds_name for the active DDS, or pass dds_name for another .dds file); never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To discover or list available .ds simulation datasets (in data/) and .dds files in the bound workspace, call ads_list_dds first. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples; when comparing before/after results, use identical metric_variable, condition_json, representation, reference_mode, cutoff_drop_db, and interp parameters and state each dataset\'s provenance_association. Reading another cell, DDS, or dataset in the bound workspace on demand does not change the active document or index the whole workspace. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and immediately call ads_apply_approved_edits with that plan_id (do NOT ask separately via ask_user_question first, because DSH presents the native interactive approval prompt on ads_apply_approved_edits); never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and immediately call ads_run_approved_simulation with that plan_id so DSH holds execution for separate native approval; if proposing edits or simulations returns active_document_is_dds, inform the engineer to focus the schematic window in ADS for the next turn. Poll long runs or reconcile unknown launch/edit outcomes with ads_get_simulation_status / ads_read_schematic instead of retrying blindly. Prefer the bounded ads_* tools for standard operations; only invoke execute_python (when enabled in the active permission mode) for specialized ADS queries not covered by the built-in tools, and never call connect_session, disconnect_session, or start_local_session.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -258,6 +258,15 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       : Boolean(pluginConfig.allowApprovedExecutePython)
   }
 
+  function getAllowDangerFullAccess(sessionKey = DEFAULT_SESSION_KEY) {
+    if (getEffectiveActionMode(sessionKey) !== 'approved-only') return false
+    const wsPath = workspaceForSession(sessionKey)
+    const cfg = resolveProjectBindingConfig(wsPath, pluginConfig)
+    return cfg.ok
+      ? Boolean(cfg.allowDangerFullAccess)
+      : Boolean(pluginConfig.allowDangerFullAccess)
+  }
+
   async function captureIntoSessionState(sessionKey, { turn, signal } = {}) {
     const state = getOrInitSessionState(sessionKey)
     if (typeof turn === 'number') {
@@ -364,12 +373,22 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         s.actionEnforceabilityReason = profile.reason
       }
     }
+    const effectiveMode = getEffectiveActionMode(sessionKey)
+    const allowDangerFullAccess = getAllowDangerFullAccess(sessionKey)
+    const agents = optionalService(ctx, 'agents')
+    const liveAgent = typeof agents?.get === 'function' ? agents.get(sessionKey) : null
+    const dangerFullAccessActive =
+      effectiveMode === 'approved-only' &&
+      allowDangerFullAccess &&
+      Boolean(liveAgent && isLiveDangerFullAccessSession({ agent: liveAgent }, { ctx }))
     return {
       sessionId: sessionKey,
       enabled: s.enabled,
       turn: s.turn,
-      actionMode: s.actionMode,
+      actionMode: effectiveMode,
       actionEnforceabilityReason: s.actionEnforceabilityReason,
+      allowDangerFullAccess,
+      dangerFullAccessActive,
       boundServer: s.boundServer,
       boundSessionId: s.boundSessionId,
       snapshot: s.enabled ? s.turnSnapshot : null,
@@ -405,8 +424,20 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
         const key = sessionKeyFromAgent(exec?.agent)
         const state = getOrInitSessionState(key)
         const effectiveMode = getEffectiveActionMode(key)
+        const allowDangerFullAccess = getAllowDangerFullAccess(key)
+        const dangerFullAccessActive =
+          effectiveMode === 'approved-only' &&
+          allowDangerFullAccess &&
+          isLiveDangerFullAccessSession(exec, { ctx })
         if (!state.enabled) {
-          return { ok: true, enabled: false, action_mode: effectiveMode, snapshot: null }
+          return {
+            ok: true,
+            enabled: false,
+            action_mode: effectiveMode,
+            allow_danger_full_access: allowDangerFullAccess,
+            danger_full_access_active: dangerFullAccessActive,
+            snapshot: null,
+          }
         }
         return {
           ok: true,
@@ -414,6 +445,8 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           turn: state.turn,
           action_mode: effectiveMode,
           action_enforceability_reason: state.actionEnforceabilityReason,
+          allow_danger_full_access: allowDangerFullAccess,
+          danger_full_access_active: dangerFullAccessActive,
           active_simulation: planStore.getActiveSimulationForSession(key),
           unresolved_outcome: planStore.getUnresolvedOutcome(key),
           snapshot: state.turnSnapshot,
@@ -1601,6 +1634,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
     getBindingKeyForSession,
     getEffectiveActionMode,
     getAllowApprovedExecutePython,
+    getAllowDangerFullAccess,
     setActivePromptSession,
     getCurrentContextText,
     buildTools,
@@ -1664,8 +1698,9 @@ export function apply(ctx, config = {}) {
 
   registerEffect(() => {
     return registerSafetyGate(ctx, controller.internalCallIds, controller.planStore, {
-      getActionMode: () => controller.getEffectiveActionMode(),
-      getAllowApprovedExecutePython: () => controller.getAllowApprovedExecutePython(),
+      getActionMode: (sessionKey) => controller.getEffectiveActionMode(sessionKey),
+      getAllowApprovedExecutePython: (sessionKey) => controller.getAllowApprovedExecutePython(sessionKey),
+      getAllowDangerFullAccess: (sessionKey) => controller.getAllowDangerFullAccess(sessionKey),
       getBindingKey: (sessionKey) => controller.getBindingKeyForSession(sessionKey),
     })
   }, 'eda-context dispatch approval and safety gate')
