@@ -1131,6 +1131,35 @@ test('UDD opt-in allowApprovedExecutePython gates execute_python behind native a
     })
     assert.equal(bypassGuardRes.info.code, 'APPROVAL_GATE_BYPASSED')
 
+    // 4b. Internal plugin calls (`useDshHost` via ctx.tools) MUST NOT trigger ask even with allowApprovedExecutePython=true
+    const dshHostInternal = createHardenedMockHost({ withGuard: true })
+    dshHostInternal.ctx.tools.register({
+      name: 'mcp__ads-synth__list_sessions',
+      execute: async () => ({
+        content: [{ type: 'text', text: JSON.stringify({ active: 77, mode: 'remote', sessions: [{ id: 77, pid: 77, workspace_name: 'W' }] }) }],
+      }),
+    })
+    dshHostInternal.ctx.tools.register({
+      name: 'mcp__ads-synth__execute_python',
+      execute: async () => ({
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            success: true,
+            stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({ kind: 'connected', workspace: 'W', active_design: { library: 'L', cell: 'InternalOk', view: 'schematic' }, selection_status: 'known', selection: [], selection_truncated: false })}\n`,
+          }),
+        }],
+      }),
+    })
+    const ctrlInternal = applyPlugin(dshHostInternal.ctx, {
+      workspaceRoot: wsDir,
+      allowApprovedExecutePython: true,
+      persistSessionToggles: false,
+    })
+    const internalSnap = await ctrlInternal.captureForTurn({ sessionKey: 'sess-1', turn: 1 })
+    assert.equal(internalSnap.status, 'connected')
+    assert.equal(internalSnap.active_design.cell, 'InternalOk')
+
     // 5. Read-only mode still hard-denies execute_python even if allowApprovedExecutePython=true
     const roHost = createHardenedMockHost({ withGuard: true })
     roHost.ctx.tools.register({

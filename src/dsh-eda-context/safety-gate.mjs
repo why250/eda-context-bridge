@@ -279,6 +279,9 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
  * @returns {{ kind: 'deny', reason: string } | { kind: 'ask', reason: string, displayReason: { en: string, zh: string } } | null}
  */
 export function decideToolDispatchGate(exec, internalCallIds, planStore = null, options = {}) {
+  if (isVerifiedInternalCall(exec, internalCallIds)) {
+    return null
+  }
   const denied = checkBaseDenials(exec, internalCallIds, planStore, options)
   if (denied) return denied
 
