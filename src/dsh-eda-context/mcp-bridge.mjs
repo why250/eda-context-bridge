@@ -115,6 +115,12 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
   const enabled = pluginConfig.enabled ?? fileCfg.enabled ?? true
   const rawActionMode = pluginConfig.actionMode ?? fileCfg.actionMode ?? 'approved-only'
   const actionMode = rawActionMode === 'read-only' ? 'read-only' : 'approved-only'
+  const allowApprovedExecutePython = Boolean(
+    pluginConfig.allowApprovedExecutePython ?? fileCfg.allowApprovedExecutePython ?? false
+  )
+  const allowDangerFullAccess = Boolean(
+    pluginConfig.allowDangerFullAccess ?? fileCfg.allowDangerFullAccess ?? false
+  )
   const planTtlMs = pluginConfig.planTtlMs ?? fileCfg.planTtlMs ?? undefined
 
   return {
@@ -123,6 +129,8 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
     mcpConfigPath,
     timeoutMs,
     actionMode,
+    allowApprovedExecutePython,
+    allowDangerFullAccess,
     planTtlMs,
     binding: createSessionBinding({
       serverName,
@@ -142,6 +150,12 @@ function normalizeDshToolEntry(entry, fullName) {
     throw new Error(`DSH tool ${fullName} failed: ${entry.error.message}`)
   }
   if (entry.value && typeof entry.value === 'object') {
+    if (entry.value.structuredContent && typeof entry.value.structuredContent === 'object') {
+      return { structuredContent: entry.value.structuredContent, isError: Boolean(entry.isError) }
+    }
+    if (Array.isArray(entry.value.content)) {
+      return { content: entry.value.content, isError: Boolean(entry.isError) }
+    }
     return { structuredContent: entry.value, isError: Boolean(entry.isError) }
   }
   if (typeof entry.value === 'string') {

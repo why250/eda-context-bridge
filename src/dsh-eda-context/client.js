@@ -290,7 +290,14 @@ window.__ModuleLoader__.load({
           'div',
           null,
           row('Auto-capture', enabled ? 'Enabled (per user turn)' : 'Disabled for this session'),
-          row('Action Mode', state?.actionMode === 'approved-only' ? 'Approved-only (native prompt)' : 'Read-only'),
+          row(
+            'Action Mode',
+            state?.dangerFullAccessActive
+              ? 'Danger full-access (auto-allow)'
+              : state?.actionMode === 'approved-only'
+                ? 'Approved-only (native prompt)'
+                : 'Read-only'
+          ),
           row('MCP Server', state?.boundServer || '—'),
           row('Bound ADS PID', state?.boundSessionId || snap?.session_id || '—'),
           row('Status', !enabled ? 'disabled' : snap?.status || 'awaiting first turn / refresh'),

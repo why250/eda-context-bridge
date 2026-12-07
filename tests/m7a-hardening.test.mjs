@@ -16,6 +16,7 @@ import {
 import { createSessionBinding } from '../src/context-core/index.mjs'
 import { apply as applyPlugin } from '../src/dsh-eda-context/index.mjs'
 import { createDshToolsMcpCaller } from '../src/dsh-eda-context/mcp-bridge.mjs'
+import { createMonotonicToolGuard, decideToolDispatchGate, isLiveDangerFullAccessSession } from '../src/dsh-eda-context/safety-gate.mjs'
 
 function runPythonHardening({
   code,
@@ -932,7 +933,7 @@ test('M7A A3: no batch-to-single fallback after mutation dispatch, lost-response
     assert.equal(blockedProp.value.reason_code, 'unresolved_outcome_reconciliation_required')
 
     // Independent read-only schematic read observes R1 == '90 Ohm' and reconciles!
-    const reconRead = await host.callTool('ads_read_active_schematic', {})
+    const reconRead = await host.callTool('ads_read_schematic', {})
     assert.equal(reconRead.value.ok, true)
     assert.equal(reconRead.value.reconciliation.reconciled, true)
     assert.equal(reconRead.value.reconciliation.classification, 'reconciled_applied')
@@ -1029,6 +1030,504 @@ test('M7A A2/A3 compat: DSH 0.2.1-rc.5 message-only approval denial marks plans 
     assert.equal(replayUnavail.isError, true)
     assert.equal(replayUnavail.gate, 'deny')
     assert.match(replayUnavail.reason, /status="invalidated"/)
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('UDD opt-in allowApprovedExecutePython gates execute_python behind native ask + monotonic guard while keeping session controls denied', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'edactx-udd-py-'))
+  writeFileSync(join(wsDir, '.mcp.json'), JSON.stringify({ mcpServers: { 'ads-synth': { command: 'node', args: ['-v'] } } }), 'utf8')
+  mkdirSync(join(wsDir, '.local'), { recursive: true })
+  writeFileSync(
+    join(wsDir, '.local', 'eda-context-binding.json'),
+    JSON.stringify({ sessionId: 77, workspace: 'W', allowApprovedExecutePython: true }),
+    'utf8'
+  )
+
+  const host = createHardenedMockHost({ withGuard: true })
+  let directPyExecs = 0
+  host.ctx.tools.register({
+    name: 'mcp__ads-synth__execute_python',
+    execute: async () => {
+      directPyExecs += 1
+      return { success: true, stdout: '["ds1.ds"]' }
+    },
+  })
+  host.ctx.tools.register({
+    name: 'mcp__ads-synth__connect_session',
+    execute: async () => ({ connected: true }),
+  })
+
+  try {
+    applyPlugin(host.ctx, {
+      workspaceRoot: wsDir,
+      mcpCaller: {
+        async callTool(name) {
+          if (name === 'list_sessions') return { active: 77, mode: 'remote', sessions: [{ id: 77, pid: 77, workspace_name: 'W' }] }
+          return { success: true, stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({ kind: 'no_design', workspace: 'W', reason_code: 'no_open_design_window' })}\n` }
+        },
+      },
+      persistSessionToggles: false,
+    })
+
+    // 1. Session control remains hard-denied even when allowApprovedExecutePython=true
+    const connRes = await host.callTool('mcp__ads-synth__connect_session', { session_id: 99 })
+    assert.equal(connRes.isError, true)
+    assert.equal(connRes.gate, 'deny')
+
+    // 2. Nested PTC & subagent calls to execute_python remain hard-denied
+    const ptcRes = await host.callTool('mcp__ads-synth__execute_python', { code: 'print(1)' }, { parent: 'run_code' })
+    assert.equal(ptcRes.isError, true)
+    assert.equal(ptcRes.gate, 'deny')
+
+    const subRes = await host.callTool(
+      'mcp__ads-synth__execute_python',
+      { code: 'print(1)' },
+      { agent: { id: 'sess-sub', session: { header: { origin: 'subagent' } } } }
+    )
+    assert.equal(subRes.isError, true)
+    assert.equal(subRes.gate, 'deny')
+
+    // 3. Rejection blocks execution
+    host.setApprovalPolicy('reject')
+    const rejRes = await host.callTool('mcp__ads-synth__execute_python', { code: 'print("hi")' })
+    assert.equal(rejRes.isError, true)
+    assert.equal(rejRes.gate, 'rejected')
+    assert.equal(directPyExecs, 0)
+
+    // 4. Approval executes once and monotonic guard checks askedTokens
+    host.setApprovalPolicy('allow')
+    const okRes = await host.callTool('mcp__ads-synth__execute_python', { code: 'print("hi")' })
+    assert.equal(okRes.isError, false)
+    assert.equal(directPyExecs, 1)
+
+    const askedTokens = new Set()
+    const askDecision = decideToolDispatchGate(
+      {
+        token: Symbol('t1'),
+        name: 'mcp__ads-synth__execute_python',
+        arguments: { code: 'print("preview_me")' },
+        agent: { id: 'sess-1', session: { header: {} } },
+      },
+      new Set(),
+      null,
+      { actionMode: 'approved-only', allowApprovedExecutePython: true, askedTokens }
+    )
+    assert.equal(askDecision.kind, 'ask')
+    assert.match(askDecision.reason, /preview_me/)
+    assert.match(askDecision.displayReason.zh, /preview_me/)
+
+    const monoGuard = createMonotonicToolGuard(new Set(), null, {
+      actionMode: 'approved-only',
+      allowApprovedExecutePython: true,
+      askedTokens,
+    })
+    const bypassGuardRes = monoGuard({
+      token: Symbol('unasked'),
+      name: 'mcp__ads-synth__execute_python',
+      arguments: { code: 'print(1)' },
+      agent: { id: 'sess-1', session: { header: {} } },
+    })
+    assert.equal(bypassGuardRes.info.code, 'APPROVAL_GATE_BYPASSED')
+
+    // 4b. Internal plugin calls (`useDshHost` via ctx.tools) MUST NOT trigger ask even with allowApprovedExecutePython=true
+    const dshHostInternal = createHardenedMockHost({ withGuard: true })
+    dshHostInternal.ctx.tools.register({
+      name: 'mcp__ads-synth__list_sessions',
+      execute: async () => ({
+        content: [{ type: 'text', text: JSON.stringify({ active: 77, mode: 'remote', sessions: [{ id: 77, pid: 77, workspace_name: 'W' }] }) }],
+      }),
+    })
+    dshHostInternal.ctx.tools.register({
+      name: 'mcp__ads-synth__execute_python',
+      execute: async () => ({
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            success: true,
+            stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({ kind: 'connected', workspace: 'W', active_design: { library: 'L', cell: 'InternalOk', view: 'schematic' }, selection_status: 'known', selection: [], selection_truncated: false })}\n`,
+          }),
+        }],
+      }),
+    })
+    const ctrlInternal = applyPlugin(dshHostInternal.ctx, {
+      workspaceRoot: wsDir,
+      allowApprovedExecutePython: true,
+      persistSessionToggles: false,
+    })
+    const internalSnap = await ctrlInternal.captureForTurn({ sessionKey: 'sess-1', turn: 1 })
+    assert.equal(internalSnap.status, 'connected')
+    assert.equal(internalSnap.active_design.cell, 'InternalOk')
+
+    // 5. Read-only mode still hard-denies execute_python even if allowApprovedExecutePython=true
+    const roHost = createHardenedMockHost({ withGuard: true })
+    roHost.ctx.tools.register({
+      name: 'mcp__ads-synth__execute_python',
+      execute: async () => ({ success: true }),
+    })
+    applyPlugin(roHost.ctx, {
+      workspaceRoot: wsDir,
+      actionMode: 'read-only',
+      allowApprovedExecutePython: true,
+      mcpCaller: { async callTool() { return { active: 77, mode: 'remote', sessions: [] } } },
+      persistSessionToggles: false,
+    })
+    const roPy = await roHost.callTool('mcp__ads-synth__execute_python', { code: 'print(1)' })
+    assert.equal(roPy.isError, true)
+    assert.equal(roPy.gate, 'deny')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('UDD opt-in allowDangerFullAccess auto-allows execute_python, native tools, and bounded plans ONLY when live session is in danger-full-access', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'edactx-udd-dfa-'))
+  writeFileSync(join(wsDir, '.mcp.json'), JSON.stringify({ mcpServers: { 'ads-synth': { command: 'node', args: ['-v'] } } }), 'utf8')
+  mkdirSync(join(wsDir, '.local'), { recursive: true })
+  writeFileSync(
+    join(wsDir, '.local', 'eda-context-binding.json'),
+    JSON.stringify({ sessionId: 77, workspace: 'W' }),
+    'utf8'
+  )
+
+  function createPermissionAwareHost({ preset = 'workspace-write', withPermissionPresets = true } = {}) {
+    let currentPreset = preset
+    let currentSandbox = preset
+    let currentApproval = preset === 'danger-full-access' ? 'never' : 'ask'
+    const tools = new Map()
+    const preStepHooks = []
+    const preExecHooks = []
+    const toolGuards = []
+    const toolResultHooks = []
+    const liveAgents = new Map([
+      ['sess-1', { id: 'sess-1', session: { id: 'sess-1', header: {} } }],
+    ])
+
+    const services = {
+      agents: { get: (id) => liveAgents.get(id) },
+      approval: {
+        effectivePolicy: (session) => (session?.id === 'sess-1' ? currentApproval : 'ask'),
+      },
+      sandboxPolicy: {
+        resolve: ({ session } = {}) => ({
+          mode: session?.id === 'sess-1' ? currentSandbox : 'workspace-write',
+          workspaceRoot: wsDir,
+        }),
+      },
+      ...(withPermissionPresets
+        ? {
+            permissionPresets: {
+              current: (session) => (session?.id === 'sess-1' ? currentPreset : 'workspace-write'),
+            },
+          }
+        : {}),
+    }
+
+    const ctx = {
+      effect(fn) { fn() },
+      get(name) { return services[name] },
+      systemPrompt: { section() {}, context() {} },
+      on(ev, fn, opts = {}) {
+        const list = ev === 'agent/pre-step'
+          ? preStepHooks
+          : ev === 'tools/pre-execute'
+            ? preExecHooks
+            : ev === 'tools/result'
+              ? toolResultHooks
+              : null
+        if (opts?.prepend) list.unshift(fn)
+        else list.push(fn)
+        return () => {}
+      },
+      tools: {
+        register(def) { tools.set(def.name, def); return () => {} },
+        get(n) { return tools.get(n) },
+        guard(fn) { toolGuards.push(fn); return () => {} },
+        async execute({ calls, agent, parent }) {
+          const call = calls[0]
+          const args = JSON.parse(call.arguments || '{}')
+          const exec = {
+            id: call.id,
+            callId: call.id,
+            token: Symbol('exec'),
+            name: call.name,
+            arguments: args,
+            agent,
+            parent,
+          }
+          let idx = 0
+          const next = async () => (idx < preExecHooks.length ? preExecHooks[idx++](exec, next) : { kind: 'allow' })
+          const decision = await next()
+          if (decision?.kind === 'deny') {
+            const out = { isError: true, gate: 'deny', reason: decision.reason }
+            for (const h of toolResultHooks) h(exec, out)
+            return { results: [{ callId: call.id, result: out }] }
+          }
+          if (decision?.kind === 'ask') {
+            // Simulate real DSH ApprovalService: `approval: never` auto-rejects `{ kind: 'ask' }`!
+            if (services.approval.effectivePolicy(agent?.session) === 'never') {
+              const out = {
+                isError: true,
+                gate: 'rejected',
+                error: { message: `the user rejected tool "${exec.name}"` },
+              }
+              for (const h of toolResultHooks) h(exec, out)
+              return { results: [{ callId: call.id, result: out }] }
+            }
+            const out = {
+              isError: true,
+              gate: 'ask-prompted',
+              reason: decision.reason,
+            }
+            for (const h of toolResultHooks) h(exec, out)
+            return { results: [{ callId: call.id, result: out }] }
+          }
+          for (const g of toolGuards) {
+            const gd = g(exec)
+            if (gd) {
+              const out = { isError: true, gate: 'deny', reason: typeof gd === 'string' ? gd : gd.reason }
+              for (const h of toolResultHooks) h(exec, out)
+              return { results: [{ callId: call.id, result: out }] }
+            }
+          }
+          const def = tools.get(call.name)
+          const val = await def.execute(args, { agent })
+          const okOut = { isError: false, value: val }
+          for (const h of toolResultHooks) h(exec, okOut)
+          return { results: [{ callId: call.id, result: okOut }] }
+        },
+      },
+    }
+
+    return {
+      ctx,
+      preStepHooks,
+      setPreset(nextPreset) {
+        currentPreset = nextPreset
+        if (nextPreset === 'danger-full-access') {
+          currentSandbox = 'danger-full-access'
+          currentApproval = 'never'
+        } else if (nextPreset === 'auto') {
+          currentSandbox = 'danger-full-access'
+          currentApproval = 'ask'
+        } else {
+          currentSandbox = nextPreset
+          currentApproval = 'ask'
+        }
+      },
+      setRawKnobs(sandbox, approval) {
+        currentSandbox = sandbox
+        currentApproval = approval
+      },
+      async callTool(name, args = {}, { parent, agent = liveAgents.get('sess-1') } = {}) {
+        const b = await ctx.tools.execute({
+          calls: [{ type: 'tool-call', id: `c_${Math.random()}`, name, arguments: JSON.stringify(args) }],
+          agent,
+          parent,
+        })
+        return b.results[0].result
+      },
+    }
+  }
+
+  const fakeMcpCaller = {
+    async callTool(name, args) {
+      if (name === 'list_sessions') {
+        return { active: 77, mode: 'remote', sessions: [{ id: 77, pid: 77, workspace_name: 'W' }] }
+      }
+      const code = args?.code ?? ''
+      if (code.includes('_edactx_l0_probe')) {
+        return {
+          success: true,
+          stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({
+            kind: 'connected',
+            workspace: 'W',
+            active_design: { library: 'L', cell: 'C1', view: 'schematic' },
+            modified: false,
+            selection_status: 'known',
+            selection: [],
+            selection_truncated: false,
+          })}\n`,
+        }
+      }
+      if (code.includes('_edactx_m5_inspect')) {
+        return {
+          success: true,
+          stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({
+            ok: true,
+            workspace: 'W',
+            design: { library: 'L', cell: 'C1', view: 'schematic' },
+            preconditions: {
+              instance_count: 1,
+              net_count: 1,
+              modified_before: false,
+              fingerprint_sha256: 'f'.repeat(64),
+              workspace_path_sha256: 'w'.repeat(64),
+              process_pid: 77,
+              process_host: 'h1',
+              target_identities: { R1: { master: 'ads_rflib:R:symbol', is_var: false, is_deactivated: false, connections: [] } },
+            },
+            operations: [{ instance: 'R1', master: 'ads_rflib:R:symbol', kind: 'param', parameter: 'R', current_value: '50 Ohm', current_display: '50 Ohm', proposed_value: '100 Ohm' }],
+          })}\n`,
+        }
+      }
+      if (code.includes('_edactx_m5_apply')) {
+        return {
+          success: true,
+          stdout: `${EDACTX_JSON_PREFIX}${JSON.stringify({
+            ok: true,
+            outcome: 'applied',
+            mutated: true,
+            saved: false,
+            modified: true,
+            read_back_verified: true,
+            changes: [{ instance: 'R1', kind: 'param', parameter: 'R', before_value: '50 Ohm', proposed_value: '100 Ohm', after_value: '100 Ohm', verified_exact_match: true }],
+          })}\n`,
+        }
+      }
+      throw new Error('Unexpected python payload')
+    },
+  }
+
+  try {
+    // 1. Default allowDangerFullAccess=false stays fail-closed even if DSH session is danger-full-access
+    const defaultHost = createPermissionAwareHost({ preset: 'danger-full-access' })
+    for (const t of ['pwsh', 'write', 'mcp__ads-synth__execute_python', 'mcp__other__tool']) {
+      defaultHost.ctx.tools.register({ name: t, execute: async () => ({ ran: t }) })
+    }
+    applyPlugin(defaultHost.ctx, {
+      workspaceRoot: wsDir,
+      mcpCaller: fakeMcpCaller,
+      persistSessionToggles: false,
+    })
+    assert.equal((await defaultHost.callTool('pwsh', { command: 'ls' })).gate, 'deny')
+    assert.equal((await defaultHost.callTool('write', { path: 'a.txt' })).gate, 'deny')
+    assert.equal((await defaultHost.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    assert.equal((await defaultHost.callTool('mcp__other__tool', {})).gate, 'deny')
+
+    // 2. Opt-in allowDangerFullAccess=true + workspace-write / auto remains fail-closed!
+    const host = createPermissionAwareHost({ preset: 'workspace-write' })
+    let directPyCount = 0
+    for (const t of ['pwsh', 'bash', 'write', 'edit', 'run_code', 'workflow', 'subagent', 'mcp__other__tool']) {
+      host.ctx.tools.register({ name: t, execute: async () => ({ ran: t }) })
+    }
+    host.ctx.tools.register({
+      name: 'mcp__ads-synth__execute_python',
+      execute: async () => {
+        directPyCount += 1
+        return { success: true, stdout: '42' }
+      },
+    })
+    host.ctx.tools.register({
+      name: 'mcp__ads-synth__connect_session',
+      execute: async () => ({ connected: true }),
+    })
+
+    const ctrl = applyPlugin(host.ctx, {
+      workspaceRoot: wsDir,
+      allowDangerFullAccess: true,
+      allowApprovedExecutePython: false,
+      mcpCaller: fakeMcpCaller,
+      persistSessionToggles: false,
+    })
+    await host.preStepHooks[0]({ agent: { id: 'sess-1', session: { id: 'sess-1', header: {} } }, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+
+    assert.equal((await host.callTool('pwsh', { command: 'dir' })).gate, 'deny')
+    assert.equal((await host.callTool('write', { path: 'a.txt' })).gate, 'deny')
+    assert.equal((await host.callTool('run_code', { code: 'return 1' })).gate, 'deny')
+    assert.equal((await host.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    const statusWs = await host.callTool('ads_context_status', {})
+    assert.equal(statusWs.value.allow_danger_full_access, true)
+    assert.equal(statusWs.value.danger_full_access_active, false)
+    assert.equal(ctrl.getIndicatorState('sess-1').dangerFullAccessActive, false)
+
+    // Auto preset also must NOT trigger danger-full-access bypass
+    host.setPreset('auto')
+    assert.equal((await host.callTool('pwsh', { command: 'dir' })).gate, 'deny')
+    assert.equal((await host.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+
+    // 3. Switch live session to danger-full-access -> direct execute_python, native tools, and bounded plans auto-allow!
+    host.setPreset('danger-full-access')
+    const statusDfa = await host.callTool('ads_context_status', {})
+    assert.equal(statusDfa.value.action_mode, 'approved-only')
+    assert.equal(statusDfa.value.allow_danger_full_access, true)
+    assert.equal(statusDfa.value.danger_full_access_active, true)
+    assert.equal(ctrl.getIndicatorState('sess-1').dangerFullAccessActive, true)
+
+    for (const toolCall of [
+      ['pwsh', { command: 'Get-Date' }],
+      ['bash', { command: 'echo ok' }],
+      ['write', { path: 'x.txt', content: 'hi' }],
+      ['edit', { path: 'x.txt' }],
+      ['run_code', { code: 'return 1' }],
+      ['workflow', { script: 'pass' }],
+      ['subagent', { prompt: 'hi' }],
+      ['mcp__other__tool', {}],
+    ]) {
+      const res = await host.callTool(toolCall[0], toolCall[1])
+      assert.equal(res.isError, false, `Expected ${toolCall[0]} to auto-allow under danger-full-access`)
+      assert.equal(res.value.ran, toolCall[0])
+    }
+
+    const directPy = await host.callTool('mcp__ads-synth__execute_python', { code: 'print(42)' })
+    assert.equal(directPy.isError, false)
+    assert.equal(directPyCount, 1)
+
+    const nestedPy = await host.callTool('mcp__ads-synth__execute_python', { code: 'print(43)' }, { parent: Symbol('ptc') })
+    assert.equal(nestedPy.isError, false)
+    assert.equal(directPyCount, 2)
+
+    // Session controls remain hard-denied even in danger-full-access
+    const connDenied = await host.callTool('mcp__ads-synth__connect_session', { session_id: 99 })
+    assert.equal(connDenied.isError, true)
+    assert.equal(connDenied.gate, 'deny')
+
+    // Bounded edit plan still validates plan_id and executes without `{ kind: 'ask' }` auto-rejection
+    const propDfa = await host.callTool('ads_propose_schematic_edits', {
+      edits_json: JSON.stringify([{ instance: 'R1', parameter: 'R', proposed_value: '100 Ohm' }]),
+    })
+    assert.equal(propDfa.value.ok, true)
+    const applyDfa = await host.callTool('ads_apply_approved_edits', { plan_id: propDfa.value.plan.planId })
+    assert.equal(applyDfa.isError, false)
+    assert.equal(applyDfa.value.outcome, 'applied')
+
+    const bogusApply = await host.callTool('ads_apply_approved_edits', { plan_id: 'plan_fabricated' })
+    assert.equal(bogusApply.isError, true)
+    assert.equal(bogusApply.gate, 'deny')
+
+    // 4. Switching back to workspace-write immediately re-engages strict approved-only blocking!
+    host.setPreset('workspace-write')
+    assert.equal((await host.callTool('pwsh', { command: 'dir' })).gate, 'deny')
+    assert.equal((await host.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    assert.equal(ctrl.getIndicatorState('sess-1').dangerFullAccessActive, false)
+
+    // 5. actionMode: 'read-only' stays fail-closed even with allowDangerFullAccess=true + danger-full-access
+    const roHost = createPermissionAwareHost({ preset: 'danger-full-access' })
+    roHost.ctx.tools.register({ name: 'pwsh', execute: async () => ({ ran: 'pwsh' }) })
+    roHost.ctx.tools.register({ name: 'mcp__ads-synth__execute_python', execute: async () => ({ success: true }) })
+    applyPlugin(roHost.ctx, {
+      workspaceRoot: wsDir,
+      actionMode: 'read-only',
+      allowDangerFullAccess: true,
+      mcpCaller: fakeMcpCaller,
+      persistSessionToggles: false,
+    })
+    assert.equal((await roHost.callTool('mcp__ads-synth__execute_python', { code: '1+1' })).gate, 'deny')
+    assert.equal((await roHost.callTool('pwsh', { command: 'ssh host ads-mcp' })).gate, 'deny')
+    assert.equal((await roHost.callTool('ads_context_status', {})).value.danger_full_access_active, false)
+
+    // 6. Fallback detection without permissionPresets requires BOTH sandboxMode='danger-full-access' AND approval='never'
+    const fallbackHost = createPermissionAwareHost({ preset: 'danger-full-access', withPermissionPresets: false })
+    assert.equal(
+      isLiveDangerFullAccessSession({ agent: { id: 'sess-1', session: { id: 'sess-1' } } }, { ctx: fallbackHost.ctx }),
+      true
+    )
+    fallbackHost.setRawKnobs('danger-full-access', 'ask')
+    assert.equal(
+      isLiveDangerFullAccessSession({ agent: { id: 'sess-1', session: { id: 'sess-1' } } }, { ctx: fallbackHost.ctx }),
+      false
+    )
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
   }
