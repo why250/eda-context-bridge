@@ -91,7 +91,7 @@ export const SHELL_ADS_BYPASS_DENY_REASON =
   'EDA Context Bridge gate: invoking ssh, ads-mcp, or ADS batch binaries through a shell tool is denied so all ADS access stays within the session-bound, approval-enforced MCP channel.'
 
 export const UNMEDIATED_PROFILE_DENY_REASON =
-  'EDA Context Bridge gate: unmediated shell, file-mutation, terminal, PTC, workflow, plugin-manager, and subagent tools are disabled in the restricted approved-only EDA action profile.'
+  'EDA Context Bridge gate: unmediated shell, file-mutation, terminal, PTC, workflow, plugin-manager, and subagent tools are disabled in the restricted approved-only EDA action profile. Note that ADS workspaces live on the bound ADS session (often a remote host, not the local shell directory) — use ads_context_status, ads_list_dds (lists .dds displays and data/*.ds datasets), ads_read_schematic, ads_read_layout, ads_read_dds, ads_read_dataset, ads_get_simulation_status, ads_propose_* -> ads_apply_approved_edits / ads_run_approved_simulation (or approved execute_python if enabled) instead.'
 
 export const READ_ONLY_ACTION_DENY_REASON =
   'EDA Context Bridge gate: ADS write actions are disabled because this session is running in read-only mode or host monotonic guard enforcement is unavailable.'
