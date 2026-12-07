@@ -8,7 +8,7 @@
 - **Design-first & selection-optional:** Open a schematic, layout, or `.dds` display and ask directly—no component selection or manual netlist/dataset export required.
 - **Approved-only actions, no implicit save:** Normal reads need no confirmation. Circuit edits, saves, and simulation launches each require an explicit native DSH approval prompt backed by live state/fingerprint revalidation (`save=NO` / `save_required=NO` by default).
 
-See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/approved-editing.md), [Architecture](docs/architecture.md), and [CHANGELOG](CHANGELOG.md).
+See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/approved-editing.md), [Architecture](docs/architecture.md), [UDD & Git Workflow](docs/udd-workflow.md), and [CHANGELOG](CHANGELOG.md).
 
 ---
 
@@ -18,8 +18,8 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
 |---|---|
 | Desktop AI Client | Desktop DeepSeek Harness **`0.2.1-rc.5`** (`web` and `headless`); also verified with `@deepseek-ai/dsh@0.2.2-rc.5` (`headless`) |
 | Desktop OS & Runtime | Windows (PowerShell + OpenSSH client), `Node.js >= 22.0.0` (`v22.19.0` tested) |
-| Remote EDA Server | Linux (`5.14.x`, `glibc 2.34`), X11 session (`_NET_ACTIVE_WINDOW`) + `/proc` (needed to distinguish focused `hpeesofdds` windows vs ADS design windows) |
-| Keysight ADS | **ADS 2027** (`de.version() == "650"`, Python `3.14.6`), official **`ads-mcp 0.7.0`** (`<ADS_INSTALL_DIR>/bin/ads-mcp`) |
+| Remote EDA Server | Linux (`5.14.x`, `glibc 2.34`, X11 `_NET_ACTIVE_WINDOW` + `/proc`) **or** Windows Server 2022 (Win32 `GetForegroundWindow` + `CreateToolhelp32Snapshot`, PowerShell SSH) |
+| Keysight ADS | **ADS 2027** (`de.version() == "650"`, Python `3.14.6`), official **`ads-mcp 0.7.0`** (`<ADS_INSTALL_DIR>/bin/ads-mcp` on Linux or `<ADS_INSTALL_DIR>/bin/ads-mcp.exe` on Windows) |
 | SSH | Key-based non-interactive SSH (`ssh -T -o BatchMode=yes <SSH_HOST_ALIAS> ...` must succeed without password prompts or login banner stdout noise) |
 
 ---
@@ -37,21 +37,33 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
 
 2. **Start ADS 2027 GUI on the remote EDA host** in an X11 desktop/VNC session and open your disposable/test workspace + schematic or `.dds` window. Confirm its PID (`list_sessions` scans `~/hpeesof/de/sessions`).
 
-3. **Create project-local `.mcp.json` (gitignored if host-specific, or keep host alias non-secret):**
-   ```json
-   {
-     "mcpServers": {
-       "ads2027-linux": {
-         "command": "ssh",
-         "args": ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", "<SSH_HOST_ALIAS>", "<ADS_INSTALL_DIR>/bin/ads-mcp"]
+3. **Create project-local `.mcp.json` (gitignored, host-specific):**
+   - Linux remote ADS host:
+     ```json
+     {
+       "mcpServers": {
+         "ads2027-linux": {
+           "command": "ssh",
+           "args": ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", "<SSH_HOST_ALIAS>", "<ADS_INSTALL_DIR>/bin/ads-mcp"]
+         }
        }
      }
-   }
-   ```
-   Test that the SSH transport emits clean MCP frames and lists your running GUI PID:
-   ```powershell
-   ssh -T -o BatchMode=yes -o ConnectTimeout=12 <SSH_HOST_ALIAS> "<ADS_INSTALL_DIR>/bin/ads-mcp" --help
-   ```
+     ```
+   - Windows remote ADS host (PowerShell SSH):
+     ```json
+     {
+       "mcpServers": {
+         "ads2027-win": {
+           "command": "ssh",
+           "args": [
+             "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", "<SSH_HOST_ALIAS>",
+             "$env:ADS_DIR='<ADS_INSTALL_DIR>'; $env:HPEESOF_DIR='<ADS_INSTALL_DIR>'; $env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'; $env:PATH='<ADS_INSTALL_DIR>/bin;'+$env:PATH; & '<ADS_INSTALL_DIR>/bin/ads-mcp.exe'"
+           ]
+         }
+       }
+     }
+     ```
+   Test that the SSH transport connects cleanly without password prompts or login banner stdout noise.
 
 4. **Create a project-local DSH overlay in `.local/eda-context.overlay.yml` (gitignored):**
    Copy from either template and replace `<REPO_ROOT>`, `<ADS_SERVER>` (`ads2027-linux`), and `<ADS_PID>` (from `list_sessions`):

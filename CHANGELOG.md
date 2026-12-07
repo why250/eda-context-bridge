@@ -2,6 +2,17 @@
 
 All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-MM-DD.
 
+## [Unreleased]
+
+### Added
+- **Windows Remote ADS 2027 Server Support (`src/provider-ads/queries.mjs`):**
+  - Shared `_has_sibling_dds()` helper using Win32 `CreateToolhelp32Snapshot` on `os.name == "nt"` when running inside `hpeesofde`/`hpeesofemx` so closed `hpeesofdds.exe` is never spawned, while preserving Linux `/proc` detection.
+  - Cross-platform `_get_desktop_active_win_id()` using `ctypes.windll.user32.GetForegroundWindow()` on Windows alongside X11 `xprop`.
+  - Windows `hpeesofsim.exe` resolution in `_resolve_simulator_bin_and_env()` when `CircuitSimulator().hpeesofsim_path` is `None`, plus `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` launch and `taskkill /T /F` process-tree cleanup in `_terminate_run_process()`.
+  - Mock unit coverage in `tests/provider-ads.test.mjs`.
+- **UDD & Multi-Host Git Workflow ([`docs/udd-workflow.md`](docs/udd-workflow.md)):**
+  - Documented single cross-platform `main` + gitignored `.mcp.json`/`.local/` host isolation, short-branch UDD loop, and corporate desktop privacy/encryption/test-latency checks.
+
 ## [0.6.0] — 2026-12-06 (M7A–M7D Complete)
 
 ### Added

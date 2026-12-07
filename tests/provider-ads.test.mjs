@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 
 import { createSessionBinding, validateFocusSnapshot } from '../src/context-core/index.mjs'
@@ -6,6 +7,9 @@ import {
   AdsContextProvider,
   EDACTX_JSON_PREFIX,
   StdioMcpClient,
+  buildInspectSimulationRunPlanQuery,
+  buildL0FocusPythonQuery,
+  extractPrefixedJson,
 } from '../src/provider-ads/index.mjs'
 
 function mcpText(obj) {
@@ -365,4 +369,237 @@ test('StdioMcpClient speaks newline-delimited JSON-RPC 2.0 initialize + tools/ca
   } finally {
     await client.close()
   }
+})
+
+test('Windows ADS query paths: sibling DDS guard prevents exec_python spawn, GetForegroundWindow detects active DDS, and hpeesofsim.exe is resolved', () => {
+  const l0Query = buildL0FocusPythonQuery()
+  const simInspectQuery = buildInspectSimulationRunPlanQuery({
+    expectedWorkspace: 'Win_wrk',
+    library: 'Win_lib',
+    cell: 'Win_TB',
+  })
+
+  const pyHarness = `
+import io, json, os, sys, tempfile, types, contextlib
+from pathlib import Path
+from types import SimpleNamespace
+
+# 1. Verify _has_sibling_dds() on Windows avoids calling app.dds.exec_python when hpeesofdds.exe is absent,
+#    and detects active DDS via GetForegroundWindow() when hpeesofdds.exe is present.
+fake_proc_list = [
+    (500, 100, "hpeesofemx.exe"),
+    (501, 500, "hpeesofde.exe"),
+]
+idx_ref = [0]
+fg_hwnd = [0]
+dds_exec_calls = [0]
+
+class FakeDword(int):
+    pass
+
+class FakeCharArray:
+    @classmethod
+    def __mul__(cls, n):
+        return str
+
+class FakeWinTypes(types.ModuleType):
+    DWORD = FakeDword
+    LONG = int
+    WCHAR = FakeCharArray()
+    @staticmethod
+    def HANDLE(v):
+        return SimpleNamespace(value=v)
+
+class FakeStructure:
+    pass
+
+class FakeKernel32:
+    @staticmethod
+    def CreateToolhelp32Snapshot(flags, pid):
+        idx_ref[0] = 0
+        return 1
+    @staticmethod
+    def Process32FirstW(snap, pe_ref):
+        if not fake_proc_list:
+            return False
+        pid, ppid, exe = fake_proc_list[0]
+        pe_ref.th32ProcessID = pid
+        pe_ref.th32ParentProcessID = ppid
+        pe_ref.szExeFile = exe
+        idx_ref[0] = 1
+        return True
+    @staticmethod
+    def Process32NextW(snap, pe_ref):
+        if idx_ref[0] >= len(fake_proc_list):
+            return False
+        pid, ppid, exe = fake_proc_list[idx_ref[0]]
+        pe_ref.th32ProcessID = pid
+        pe_ref.th32ParentProcessID = ppid
+        pe_ref.szExeFile = exe
+        idx_ref[0] += 1
+        return True
+    @staticmethod
+    def CloseHandle(snap):
+        return True
+
+class FakeUser32:
+    @staticmethod
+    def GetForegroundWindow():
+        return fg_hwnd[0]
+
+fake_ctypes = types.ModuleType("ctypes")
+fake_ctypes.Structure = FakeStructure
+fake_ctypes.POINTER = lambda t: object
+fake_ctypes.c_ulong = int
+fake_ctypes.sizeof = lambda cls: 1
+fake_ctypes.byref = lambda obj: obj
+fake_ctypes.wintypes = FakeWinTypes("ctypes.wintypes")
+fake_ctypes.windll = SimpleNamespace(kernel32=FakeKernel32(), user32=FakeUser32())
+sys.modules["ctypes"] = fake_ctypes
+sys.modules["ctypes.wintypes"] = fake_ctypes.wintypes
+
+os.name = "nt"
+os.getpid = lambda: 501
+os.getppid = lambda: 500
+
+de_win = SimpleNamespace(is_valid=lambda: True)
+de_dsn = SimpleNamespace(lib_name="Win_lib", cell_name="Win_TB", view_name="schematic", selected_objects=[])
+de_qt_win = SimpleNamespace(winId=lambda: 7701, isVisible=lambda: True)
+dds_pmw = SimpleNamespace(winId=lambda: 8801, isActiveWindow=lambda: True)
+
+class FakeQApp:
+    @staticmethod
+    def instance():
+        return SimpleNamespace(activeWindow=lambda: None, topLevelWidgets=lambda: [de_qt_win])
+
+pyside_mod = types.ModuleType("PySide6")
+qtw_mod = types.ModuleType("PySide6.QtWidgets")
+qtw_mod.QApplication = FakeQApp
+pyside_mod.QtWidgets = qtw_mod
+sys.modules["PySide6"] = pyside_mod
+sys.modules["PySide6.QtWidgets"] = qtw_mod
+
+def fake_dds_exec(stmt, expr=""):
+    dds_exec_calls[0] += 1
+    return json.dumps({
+        "qt_active_wid": 8801,
+        "files": [{
+            "name": "Win_TB.dds",
+            "default_dataset": "Win_TB",
+            "page_count": 1,
+            "modified": False,
+            "selection_status": "known",
+            "selection": [],
+            "selection_truncated": False,
+            "windows": [{"win_id": 8801, "is_active": True, "current_page": "Page 1"}],
+        }],
+    })
+
+de_app = SimpleNamespace(
+    WindowType=SimpleNamespace(MAIN_WINDOW=0, SCHEMATIC_WINDOW=1, LAYOUT_WINDOW=2, SYMBOL_WINDOW=3),
+    current_window=lambda: de_win,
+    is_design_window=lambda w: True,
+    get_design_in_uu_from_window=lambda w: de_dsn,
+    find_windows_by_type=lambda wt: [de_win] if wt == 1 else [],
+    dds=SimpleNamespace(exec_python=fake_dds_exec),
+)
+ks = types.ModuleType("keysight")
+ks_ads = types.ModuleType("keysight.ads")
+ks_de = types.ModuleType("keysight.ads.de")
+ks_de.app = de_app
+ks_ads.de = ks_de
+ks.ads = ks_ads
+sys.modules["keysight"] = ks
+sys.modules["keysight.ads"] = ks_ads
+sys.modules["keysight.ads.de"] = ks_de
+
+with tempfile.TemporaryDirectory() as tmpdir:
+    ws_root = Path(tmpdir) / "Win_wrk"
+    (ws_root / "data").mkdir(parents=True, exist_ok=True)
+    de_ns = SimpleNamespace(
+        is_pde_app=lambda: True,
+        workspace_is_open=lambda: True,
+        active_workspace=lambda: SimpleNamespace(path=ws_root),
+        library_is_open=lambda l: True,
+        cellview_exists=lambda l, c, v: True,
+    )
+    ael_ns = SimpleNamespace(call=SimpleNamespace(db_design_is_modified=lambda d: False))
+    db_ns = SimpleNamespace()
+
+    def run_py(code):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            exec(code, {"de": de_ns, "ael": ael_ns, "db": db_ns})
+        return buf.getvalue()
+
+    out_no_dds = run_py(${JSON.stringify(l0Query)})
+    assert dds_exec_calls[0] == 0, f"Expected 0 dds.exec_python calls, got {dds_exec_calls[0]}"
+
+    # Now add sibling hpeesofdds.exe under same parent PID 500 and set foreground HWND to 8801
+    fake_proc_list.append((502, 500, "hpeesofdds.exe"))
+    fg_hwnd[0] = 8801
+    out_with_dds = run_py(${JSON.stringify(l0Query)})
+    assert dds_exec_calls[0] == 1, f"Expected 1 dds.exec_python call, got {dds_exec_calls[0]}"
+
+    # 2. Verify hpeesofsim.exe resolution on Windows when hpeesofsim_path is None
+    ads_root = Path(tmpdir) / "ADS2027"
+    (ads_root / "bin").mkdir(parents=True, exist_ok=True)
+    (ads_root / "bin" / "hpeesofsim.exe").write_text("dummy", encoding="utf-8")
+
+    ks_tb = types.ModuleType("keysight.edatoolbox")
+    ks_tb_ads = types.ModuleType("keysight.edatoolbox.ads")
+    ks_tb_ads.CircuitSimulator = lambda: SimpleNamespace(hpeesof_dir=str(ads_root), hpeesofsim_path=None, _env=dict(os.environ))
+    ks_tb.ads = ks_tb_ads
+    sys.modules["keysight.edatoolbox"] = ks_tb
+    sys.modules["keysight.edatoolbox.ads"] = ks_tb_ads
+
+    de_dsn.lib_name = "Win_lib"
+    de_dsn.cell_name = "Win_TB"
+    de_dsn.view_name = "schematic"
+    de_dsn.is_schematic = True
+    de_dsn.instances = [
+        SimpleNamespace(
+            name="AC1",
+            library_name="ads_simulation",
+            cell_name="AC",
+            view_name="symbol",
+            is_var_instance=False,
+            is_deactivated=False,
+            origin=(0, 0),
+            angle=0,
+            mirror=False,
+            parameters=[SimpleNamespace(name="Start", value="100 Hz")],
+            inst_terms=[],
+        )
+    ]
+    de_dsn.nets = []
+    de_dsn.terms = []
+    de_dsn.generate_netlist = lambda: "AC AC1 Start=100Hz"
+
+    out_sim = run_py(${JSON.stringify(simInspectQuery)})
+    print("OUT_NO_DDS::" + out_no_dds.strip())
+    print("OUT_WITH_DDS::" + out_with_dds.strip())
+    print("OUT_SIM::" + out_sim.strip())
+`
+  const res = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-'], {
+    input: pyHarness,
+    encoding: 'utf8',
+  })
+  assert.equal(res.status, 0, `Python Windows check failed:\n${res.stdout}\n${res.stderr}`)
+  const getTag = (tag) => {
+    const line = res.stdout.split(/\r?\n/).find((l) => l.startsWith(tag))
+    assert.ok(line, `Missing ${tag} in:\n${res.stdout}`)
+    return extractPrefixedJson(line.slice(tag.length))
+  }
+  const noDds = getTag('OUT_NO_DDS::')
+  assert.equal(noDds.kind, 'connected')
+  assert.equal(noDds.active_design.cell, 'Win_TB')
+
+  const withDds = getTag('OUT_WITH_DDS::')
+  assert.equal(withDds.kind, 'connected_dds')
+  assert.equal(withDds.active_dds.name, 'Win_TB')
+
+  const sim = getTag('OUT_SIM::')
+  assert.equal(sim.ok, true)
+  assert.equal(sim.sim_config.analysis_controllers[0].cell, 'AC')
 })
