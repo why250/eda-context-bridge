@@ -49,5 +49,9 @@
         # direct `execute_python` and unrestricted native tools without prompting
         # (workspace-write / read-only remain fail-closed):
         # allowDangerFullAccess: true
+        # Optional corporate endpoint opt-in when Node.js sees %TSD-Header-###%
+        # on src/provider-ads/py/*.py; reads templates in memory via an authorized
+        # local reader ('python' or 'powershell') without writing plaintext copies:
+        # pyReader: 'python'
         timeoutMs: 8000
         planTtlMs: 300000

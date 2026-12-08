@@ -316,6 +316,14 @@ export class AdsContextProvider {
           capturedAt,
         })
       }
+      if (err?.code === 'EDACTX_PY_TEMPLATE_ENCRYPTED') {
+        return createErrorSnapshot({
+          status: 'unavailable',
+          reasonCode: 'py_template_encrypted',
+          sessionId: this.#binding.sessionId ?? undefined,
+          capturedAt,
+        })
+      }
       return createErrorSnapshot({
         status: 'disconnected',
         reasonCode: 'mcp_transport_disconnected',

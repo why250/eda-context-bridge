@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 import { resolveTargetSession } from '../context-core/index.mjs'
-import { StdioMcpClient, loadMcpServerConfig } from '../provider-ads/index.mjs'
+import { StdioMcpClient, loadMcpServerConfig, probePyTemplateReadability } from '../provider-ads/index.mjs'
 import { DEFAULT_BINDING_REL_PATH, resolveProjectBindingConfig } from './mcp-bridge.mjs'
 
 export const DEFAULT_OVERLAY_REL_PATH = '.local/eda-context.overlay.yml'
@@ -107,6 +107,7 @@ export function parseOverlaySummary(yamlText) {
   let actionMode = null
   let serverName = null
   let sessionId = null
+  let pyReader = null
   let allowApprovedExecutePython = false
   let allowDangerFullAccess = false
 
@@ -141,6 +142,9 @@ export function parseOverlaySummary(yamlText) {
     const sidMatch = line.match(/^\s*sessionId:\s*['"]?([^'"\s]+)['"]?\s*$/)
     if (sidMatch) sessionId = sidMatch[1]
 
+    const pyMatch = line.match(/^\s*pyReader:\s*['"]?([A-Za-z0-9_-]+)['"]?\s*$/)
+    if (pyMatch) pyReader = pyMatch[1]
+
     if (/^\s*allowApprovedExecutePython:\s*true\s*$/.test(line)) {
       allowApprovedExecutePython = true
     }
@@ -153,6 +157,7 @@ export function parseOverlaySummary(yamlText) {
     actionMode,
     serverName,
     sessionId,
+    pyReader,
     allowApprovedExecutePython,
     allowDangerFullAccess,
     disabledPackages: [...disabledPackages],
@@ -197,6 +202,7 @@ export async function runDoctor({
   platform = process.platform,
   runCommand = defaultExecFile,
   createMcpClient = (cfg) => new StdioMcpClient(cfg),
+  checkPyTemplates = probePyTemplateReadability,
 } = {}) {
   const root = resolve(String(workspacePath))
   const checks = []
@@ -354,6 +360,7 @@ export async function runDoctor({
 
   // 5. DSH Overlay check (.local/eda-context.overlay.yml)
   const resolvedOverlayPath = resolve(root, String(overlayFile ?? DEFAULT_OVERLAY_REL_PATH))
+  let overlaySummary = null
   if (!existsSync(resolvedOverlayPath)) {
     addCheck(
       'dsh_overlay',
@@ -363,7 +370,7 @@ export async function runDoctor({
       'Copy examples/dsh-eda-context.action-profile.overlay.yml (or read-only example) to .local/eda-context.overlay.yml.'
     )
   } else {
-    const overlaySummary = parseOverlaySummary(readFileSync(resolvedOverlayPath, 'utf8'))
+    overlaySummary = parseOverlaySummary(readFileSync(resolvedOverlayPath, 'utf8'))
     if (overlaySummary.placeholders.length > 0) {
       addCheck(
         'dsh_overlay',
@@ -401,6 +408,42 @@ export async function runDoctor({
         )
       }
     }
+  }
+
+  // 5b. Python query template readability (detect endpoint-encrypted %TSD-Header-###% vs opt-in pyReader)
+  const effectivePyReader = (resolved.ok ? resolved.pyReader : null) ?? overlaySummary?.pyReader ?? null
+  let pyProbe
+  try {
+    pyProbe = checkPyTemplates('l0_focus.py', { pyReader: effectivePyReader })
+  } catch (err) {
+    pyProbe = {
+      directReadable: false,
+      wrappedByEndpoint: false,
+      reader: effectivePyReader,
+      readerReadable: false,
+      readerError: err instanceof Error ? err.message : String(err),
+    }
+  }
+  if (pyProbe.directReadable) {
+    addCheck('py_templates', 'pass', 'ADS Python templates readable directly by Node.js')
+  } else if (pyProbe.reader && pyProbe.readerReadable) {
+    addCheck('py_templates', 'pass', `ADS Python templates readable via configured pyReader ("${pyProbe.reader}")`)
+  } else if (pyProbe.reader) {
+    addCheck(
+      'py_templates',
+      'fail',
+      `ADS Python templates unreadable via configured pyReader ("${pyProbe.reader}")`,
+      { error: pyProbe.readerError },
+      'Verify the configured pyReader ("python" or "powershell") is installed and authorized to read src/provider-ads/py/*.py.'
+    )
+  } else {
+    addCheck(
+      'py_templates',
+      'fail',
+      'ADS Python templates appear wrapped/encrypted (%TSD-Header-###%) to Node.js and pyReader is not configured',
+      { wrappedByEndpoint: Boolean(pyProbe.wrappedByEndpoint) },
+      'Set "pyReader": "python" (or "powershell") in .local/eda-context-binding.json or overlay config.'
+    )
   }
 
   // 6. Optional --live probes (strictly read-only, opt-in only)

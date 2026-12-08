@@ -10,20 +10,185 @@
 // - Deletes its temporary helper function in `finally` to leave the persistent
 //   ADS Python REPL namespace clean.
 
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { sanitizeLosslessJson } from '../context-core/index.mjs'
 
 export const EDACTX_JSON_PREFIX = 'EDACTX_JSON:'
+export const TSD_HEADER_PREFIX = '%TSD-Header-###%'
+export const ALLOWED_PY_READERS = new Set(['python', 'python3', 'powershell', 'pwsh'])
 
 const PY_DIR = new URL('./py/', import.meta.url)
+const PY_DIR_PATH = fileURLToPath(PY_DIR)
 const pyCache = new Map()
+let configuredPyReader
+
+export function normalizePyReader(value) {
+  if (value === undefined || value === null) return null
+  const normalized = String(value).trim().toLowerCase()
+  if (!normalized || normalized === 'none' || normalized === 'fs' || normalized === 'default') {
+    return null
+  }
+  if (!ALLOWED_PY_READERS.has(normalized)) {
+    throw new Error(
+      `Unsupported pyReader "${value}". Allowed values: ${[...ALLOWED_PY_READERS].join(', ')}`
+    )
+  }
+  return normalized
+}
+
+export function getConfiguredPyReader() {
+  if (configuredPyReader !== undefined) return configuredPyReader
+  return normalizePyReader(process.env.EDACTX_PY_READER ?? null)
+}
+
+export function configurePyReader(reader) {
+  const next = reader === undefined ? undefined : normalizePyReader(reader)
+  if (next !== configuredPyReader) {
+    configuredPyReader = next
+    pyCache.clear()
+  }
+  return getConfiguredPyReader()
+}
+
+function makeWrappedTemplateError(filename, sourceLabel) {
+  const err = new Error(
+    `Python template "${filename}" read via ${sourceLabel} contains wrapped/null bytes (${TSD_HEADER_PREFIX}); configure pyReader ("python" or "powershell") in .local/eda-context-binding.json or overlay`
+  )
+  err.code = 'EDACTX_PY_TEMPLATE_ENCRYPTED'
+  return err
+}
+
+function validatePlaintextPy(content, filename, sourceLabel) {
+  if (content.startsWith(TSD_HEADER_PREFIX) || content.includes('\0')) {
+    throw makeWrappedTemplateError(filename, sourceLabel)
+  }
+  return content.replace(/\r\n/g, '\n')
+}
+
+function readAllPyFilesViaReader(reader) {
+  let rawJson
+  if (reader === 'python' || reader === 'python3') {
+    const pyScript = [
+      'import json, pathlib, sys',
+      'd = pathlib.Path(sys.argv[1])',
+      'out = {}',
+      'for p in sorted(d.glob("*.py")):',
+      '    out[p.name] = p.read_text(encoding="utf-8")',
+      'sys.stdout.write(json.dumps(out))',
+    ].join('\n')
+    rawJson = execFileSync(reader, ['-c', pyScript, PY_DIR_PATH], {
+      encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+    })
+  } else {
+    const exe = reader === 'powershell' && process.platform === 'win32' ? 'powershell.exe' : reader
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+      '$d = $env:EDACTX_PY_DIR',
+      '$out = @{}',
+      'Get-ChildItem -LiteralPath $d -Filter *.py | Sort-Object Name | ForEach-Object {',
+      '  $out[$_.Name] = [System.IO.File]::ReadAllText($_.FullName, [System.Text.UTF8Encoding]::new($false, $true))',
+      '}',
+      '$out | ConvertTo-Json -Compress',
+    ].join('; ')
+    rawJson = execFileSync(exe, ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+      encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+      env: { ...process.env, EDACTX_PY_DIR: PY_DIR_PATH },
+    })
+  }
+
+  const parsed = JSON.parse(rawJson)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Unexpected batch response from pyReader "${reader}"`)
+  }
+  const validated = new Map()
+  for (const [name, text] of Object.entries(parsed)) {
+    if (typeof text !== 'string') continue
+    validated.set(name, validatePlaintextPy(text, name, reader))
+  }
+  return validated
+}
+
+/**
+ * Inspect whether `src/provider-ads/py/<filename>` is directly readable as
+ * plaintext by Node.js, and (when `pyReader` is configured) whether the
+ * configured authorized reader yields clean UTF-8 without wrapper bytes.
+ */
+export function probePyTemplateReadability(filename = 'l0_focus.py', { pyReader = null } = {}) {
+  const rawDirect = fs.readFileSync(new URL(filename, PY_DIR), 'utf8')
+  const wrappedByEndpoint = rawDirect.startsWith(TSD_HEADER_PREFIX)
+  const directReadable = !wrappedByEndpoint && !rawDirect.includes('\0')
+  const reader = normalizePyReader(pyReader)
+  if (directReadable || !reader) {
+    return {
+      filename,
+      directReadable,
+      wrappedByEndpoint,
+      reader,
+      readerReadable: directReadable,
+      readerError: null,
+    }
+  }
+  try {
+    const loaded = readAllPyFilesViaReader(reader)
+    const text = loaded.get(filename)
+    if (typeof text !== 'string' || text.length === 0) {
+      return {
+        filename,
+        directReadable: false,
+        wrappedByEndpoint,
+        reader,
+        readerReadable: false,
+        readerError: `Missing "${filename}" in ${reader} batch read`,
+      }
+    }
+    return {
+      filename,
+      directReadable: false,
+      wrappedByEndpoint,
+      reader,
+      readerReadable: true,
+      readerError: null,
+    }
+  } catch (err) {
+    return {
+      filename,
+      directReadable: false,
+      wrappedByEndpoint,
+      reader,
+      readerReadable: false,
+      readerError: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
 
 function loadPyFile(filename) {
   let content = pyCache.get(filename)
-  if (content === undefined) {
-    content = fs.readFileSync(new URL(filename, PY_DIR), 'utf8').replace(/\r\n/g, '\n')
-    pyCache.set(filename, content)
+  if (content !== undefined) {
+    return content
   }
+
+  const reader = getConfiguredPyReader()
+  if (reader) {
+    const loaded = readAllPyFilesViaReader(reader)
+    for (const [name, text] of loaded.entries()) {
+      pyCache.set(name, text)
+    }
+    content = pyCache.get(filename)
+    if (content === undefined) {
+      throw new Error(`Python template "${filename}" not found via pyReader "${reader}"`)
+    }
+    return content
+  }
+
+  const raw = fs.readFileSync(new URL(filename, PY_DIR), 'utf8')
+  content = validatePlaintextPy(raw, filename, 'node')
+  pyCache.set(filename, content)
   return content
 }
 
