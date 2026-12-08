@@ -4,6 +4,8 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-08 (Post-v0.6.0 UDD Release)
+
 ### Added
 - **Honest Edit Rollback (`ads_rollback_edit`, `src/provider-ads/py/rollback_edit.py`, `plan-store.mjs`, `safety-gate.mjs`, `tools-action.mjs`, `tests/honest-rollback.test.mjs`):**
   - Attached compact `edit_receipt` metadata (`pre_modified`, `pre_fingerprint_sha256`, `post_fingerprint_sha256`, `rollback_eligible`, `rollback_mode`) to `ads_apply_approved_edits` outcomes.
@@ -19,6 +21,13 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 - **Python Linting in CI (`ruff.toml`, `.github/workflows/ci.yml`):** Added `ruff check probes/ads-context src/provider-ads/py` (`E4/E7/E9/F` with ADS runtime builtins `de`, `db`, `ael`) and a new AST/template expansion test (`tests/queries-python.test.mjs`).
 - **Extracted ADS Python Query Modules (`src/provider-ads/py/*.py`):** Split all 15 embedded Python helper/query blocks out of `src/provider-ads/queries.mjs` (4,379 lines -> ~340 lines) into standalone `.py` files loaded via `node:fs` with zero new npm dependencies and removed an unused `math` import in `read_dds.py`.
 - **MIT LICENSE + minimal CI (`.github/workflows/ci.yml`):** Node 22 + Python 3.12, runs `npm test` and the Python probes (`python3 -m unittest discover -s probes/ads-context -p "test_*.py" -v`, with `jsonschema` installed for the schema-parity and probe tests).
+- **Windows Remote ADS 2027 Server Support (`src/provider-ads/queries.mjs`):**
+  - Shared `_has_sibling_dds()` helper using Win32 `CreateToolhelp32Snapshot` on `os.name == "nt"` when running inside `hpeesofde`/`hpeesofemx` so closed `hpeesofdds.exe` is never spawned, while preserving Linux `/proc` detection.
+  - Cross-platform `_get_desktop_active_win_id()` using `ctypes.windll.user32.GetForegroundWindow()` on Windows alongside X11 `xprop`.
+  - Windows `hpeesofsim.exe` resolution in `_resolve_simulator_bin_and_env()` when `CircuitSimulator().hpeesofsim_path` is `None`, plus `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` launch and `taskkill /T /F` process-tree cleanup in `_terminate_run_process()`.
+  - Mock unit coverage in `tests/provider-ads.test.mjs`.
+- **UDD & Multi-Host Git Workflow ([`docs/udd-workflow.md`](docs/udd-workflow.md)):**
+  - Documented single cross-platform `main` + gitignored `.mcp.json`/`.local/` host isolation, short-branch UDD loop, and corporate desktop privacy/encryption/test-latency checks.
 
 ### Fixed
 - **Live ADS 2027 DDS Read Resilience (`read_dds.py`, `result_provenance_helper.py`):** Guarded per-trace/equation `.variable` / `.markers` property access with `eval_error` isolation in `read_dds.py` and guarded `app.get_design_in_uu_from_window()` across transient non-design windows in `result_provenance_helper.py` (discovered and verified live against ADS 2027 GUI).
@@ -32,15 +41,6 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 - **Opt-In Human-Approved `execute_python` Gate (`allowApprovedExecutePython`) & `danger-full-access` Linkage (`allowDangerFullAccess`):**
   - Added `allowApprovedExecutePython` (default `false`) in `src/dsh-eda-context/safety-gate.mjs` / `mcp-bridge.mjs` / `index.mjs`. When enabled under `actionMode: 'approved-only'`, direct main-agent `mcp__*__execute_python` calls pause at a native DSH `{ kind: 'ask' }` code-preview approval prompt enforced by monotonic `ctx.tools.guard`, while `connect_session`, `disconnect_session`, `start_local_session`, nested `run_code`, and `subagent` calls remain hard-denied.
   - Added `allowDangerFullAccess` (default `false`): ONLY when explicitly enabled in project/session config AND the live DSH session is actively running under the `danger-full-access` permission preset (`approval: never`), the dispatch gate and monotonic guard auto-allow direct `execute_python`, native/unrestricted tools, and bounded action execution without prompting (while keeping `connect_session`/`disconnect_session`/`start_local_session` denied). Default `approved-only` / `workspace-write` and `read-only` sessions remain strictly fail-closed.
-
-### Added
-- **Windows Remote ADS 2027 Server Support (`src/provider-ads/queries.mjs`):**
-  - Shared `_has_sibling_dds()` helper using Win32 `CreateToolhelp32Snapshot` on `os.name == "nt"` when running inside `hpeesofde`/`hpeesofemx` so closed `hpeesofdds.exe` is never spawned, while preserving Linux `/proc` detection.
-  - Cross-platform `_get_desktop_active_win_id()` using `ctypes.windll.user32.GetForegroundWindow()` on Windows alongside X11 `xprop`.
-  - Windows `hpeesofsim.exe` resolution in `_resolve_simulator_bin_and_env()` when `CircuitSimulator().hpeesofsim_path` is `None`, plus `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` launch and `taskkill /T /F` process-tree cleanup in `_terminate_run_process()`.
-  - Mock unit coverage in `tests/provider-ads.test.mjs`.
-- **UDD & Multi-Host Git Workflow ([`docs/udd-workflow.md`](docs/udd-workflow.md)):**
-  - Documented single cross-platform `main` + gitignored `.mcp.json`/`.local/` host isolation, short-branch UDD loop, and corporate desktop privacy/encryption/test-latency checks.
 
 ## [0.6.0] — 2026-12-06 (M7A–M7D Complete)
 

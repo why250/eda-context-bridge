@@ -8,7 +8,7 @@
 - **Design-first & selection-optional:** Open a schematic, layout, or `.dds` display and ask directly—no component selection or manual netlist/dataset export required.
 - **Approved-only actions, no implicit save:** Normal reads need no confirmation. Circuit edits, saves, and simulation launches each require an explicit native DSH approval prompt backed by live state/fingerprint revalidation (`save=NO` / `save_required=NO` by default).
 
-See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/approved-editing.md), [Architecture](docs/architecture.md), [UDD & Git Workflow](docs/udd-workflow.md), and [CHANGELOG](CHANGELOG.md).
+See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/approved-editing.md), [Architecture](docs/architecture.md), [UDD & Git Workflow](docs/udd-workflow.md), [Improvement Plan](docs/improvement-plan.md), and [CHANGELOG](CHANGELOG.md).
 
 ---
 
@@ -31,6 +31,7 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
    git clone https://github.com/why250/eda-context-bridge.git
    cd eda-context-bridge
    npm test
+   npm run doctor
    python -m unittest discover -s probes/ads-context -p "test_*.py" -v
    ```
    *(Zero third-party `npm install` runtime dependencies are required by the plugin itself. On Linux/macOS use `python3` in place of `python`; `npm test` picks the right one automatically.)*
@@ -63,7 +64,7 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
        }
      }
      ```
-   Test that the SSH transport connects cleanly without password prompts or login banner stdout noise.
+   Verify local config offline with `npm run doctor`, and verify SSH stdout cleanliness + `ads-mcp` `list_sessions` reachability with `npm run doctor -- --live` (add `--json` for machine-readable output).
 
 4. **Create a project-local DSH overlay in `.local/eda-context.overlay.yml` (gitignored):**
    Copy from either template and replace `<REPO_ROOT>`, `<ADS_SERVER>` (`ads2027-linux`), and `<ADS_PID>` (from `list_sessions`):
@@ -89,7 +90,10 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
 2. **Exact 1-D AC/S-parameter metrics & provenance:** `ads_read_dataset` separates `source_verified` vs `source_candidate` vs `source_unknown` and `freshness_matched` vs `stale` vs `unknown`. Unreceipted baseline `.ds` files can be read for exact peak / $-3\text{ dB}$ / frequency lookups without pretending they reflect live unsaved schematic edits.
 3. **Approve one bounded schematic edit (`save=NO`):** Ask the assistant for a parameter/`VAR` change. DSH holds execution at the native interactive approval prompt showing before/after values, state fingerprint, and `save=NO`, then revalidates live state inside `db.Transaction` and reads back values.
 4. **Approve one bounded simulation (`save_required=NO`):** Focus the schematic testbench in ADS and ask to simulate. DSH shows a separate **`SIMULATE`** prompt previewing active analysis controllers, unique non-overwriting output `.ds` name, timeout (`1..600 s`), netlist SHA-256, and `save_required=NO`. Upon verified `exit_code == 0` and non-empty `varblock_names`, `dsh-eda-context` writes a private receipt to `.local/eda-run-receipts.json` so subsequent `ads_read_dataset` comparisons report `source_verified` + `freshness_matched`.
-5. **Lifecycle guards:** Only one simulation runs at a time per bound session; exiting DSH cancels in-flight simulations (`dispose()`); remote timeout watchdogs terminate hung `hpeesofsim` runs automatically; lost-response timeouts lock mutations under `unresolved_outcome_reconciliation_required` until read-only reconciliation (`ads_read_active_schematic` / `ads_get_simulation_status`) runs.
+5. **RF presets, CITIfiles, run comparison, DDS plot generation & honest rollback (`v0.7.0`):**
+   - Pass `rf_preset` (`two_port_sp`, `insertion_loss`, `return_loss`, `group_delay`, `stability_factor`) to `ads_read_dataset` on `.ds` or Momentum `.cti` CITIfiles (discovered via `ads_list_dds`), and compare two receipted runs deterministically via `ads_compare_runs`.
+   - Generate native `.dds` RF plot pages (`RectPlot` + `SmithChart`) behind native approval (`ads_propose_dds_plot` -> `ads_apply_approved_dds`), undo clean approved schematic edits honestly via `ads_rollback_edit` (`revert_unsaved` vs `manual_undo`), and verify live `keysight.ads.*` Python signatures read-only via `ads_inspect_api`.
+6. **Lifecycle guards:** Only one simulation runs at a time per bound session; exiting DSH cancels in-flight simulations (`dispose()`); remote timeout watchdogs terminate hung `hpeesofsim` runs automatically; lost-response timeouts lock mutations under `unresolved_outcome_reconciliation_required` until read-only reconciliation (`ads_read_schematic` / `ads_get_simulation_status`) runs.
 
 ---
 
@@ -110,9 +114,10 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
 | `non_design_window_focused` | ADS Main Window (library browser) is focused instead of an editor while multiple windows exist | Click inside the schematic, layout, or `.dds` window in ADS and re-send or click **Refresh Now**. |
 | `active_document_is_dds` on edit/simulate | Current turn captured a `.dds` display window instead of a schematic | Focus the schematic window in ADS before asking to edit or simulate (read-only DDS/dataset queries work on either window). |
 | `simulation_run_in_progress` | An earlier simulation is still running in the bound session | Poll `ads_get_simulation_status` or ask to cancel it (`cancel=true` prompts for approval). |
-| `unresolved_outcome_reconciliation_required` | Prior edit or simulation lost transport response (`unknown` / `partial`) | Do not retry blindly; call `ads_read_active_schematic` (for edits) or `ads_get_simulation_status` (for simulations) to reconcile state. |
+| `unresolved_outcome_reconciliation_required` | Prior edit or simulation lost transport response (`unknown` / `partial`) | Do not retry blindly; call `ads_read_schematic` (for edits) or `ads_get_simulation_status` (for simulations) to reconcile state. |
 | SSH timeout / `255` / garbage JSON errors | Shell startup script printing motd on remote Linux or expired SSH auth | Ensure `ssh -T -o BatchMode=yes <SSH_HOST_ALIAS> true` exits `0` with **empty** stdout/stderr. |
 | `action_mode` degraded to `read-only` | Host DSH build lacks monotonic `ctx.tools.guard` or overlay set `read-only` | Upgrade DSH to `>= 0.2.1-rc.5` and confirm `actionMode: 'approved-only'` in the overlay. |
+| `py_template_encrypted` (`EDACTX_PY_TEMPLATE_ENCRYPTED`) | Corporate endpoint encryption wrapped `src/provider-ads/py/*.py` when read by Node.js | Run `npm run doctor` and configure `pyReader: "python"` or `"powershell"` in `.local/eda-context-binding.json` or the overlay. |
 
 ---
 
@@ -126,7 +131,7 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
 
 ## Milestone status & reports
 
-All **M0–M7D** milestones have recorded verification reports as of `2026-12-06` (`v0.6.0`):
+All **M0–M7D** milestones have recorded verification reports (`v0.6.0`), and all **Post-v0.6.0 UDD Steps 1–7** shipped in **`v0.7.0`** (`2026-12-08`, PR #20–#29; see [Improvement Plan](docs/improvement-plan.md) and [CHANGELOG](CHANGELOG.md)):
 - **M0:** [ADS live probe](docs/reports/M0-ads-live-context.md), [DSH seam](docs/reports/M0-dsh-seam.md)
 - **M1:** [Provider & context core](docs/reports/M1-ads-provider-context-core.md)
 - **M2/M3:** [DSH plugin](docs/reports/M2-dsh-plugin.md), [Context panel & real DSH](docs/reports/M3-context-panel-and-real-dsh.md)
