@@ -1,6 +1,6 @@
 # Improvement Plan (Post-v0.6.0 UDD)
 
-Status: **Active backlog (2026-12-07)** — grounded in `v0.6.0` (`M0–M7D` complete), `AGENTS.md` non-negotiable boundaries, and open-source EDA/MCP ecosystem benchmarks.
+Status: **Active backlog (2026-12-08)** — grounded in `v0.6.0` (`M0–M7D` complete), `AGENTS.md` non-negotiable boundaries, and open-source EDA/MCP ecosystem benchmarks.
 
 This plan follows [UDD & multi-host Git workflow](udd-workflow.md): keep `main` runnable for daily ADS 2027 work on both Linux and Windows servers, preserve the zero-dependency Node.js core and small model-visible tool surface, and land improvements as small, verified, single-topic PRs.
 
@@ -39,12 +39,26 @@ This plan follows [UDD & multi-host Git workflow](udd-workflow.md): keep `main` 
 - **Problem:** In multi-turn RF tuning loops, relying on the LLM to remember earlier parameter values and recompute metric deltas across runs wastes tokens and risks arithmetic/attribution drift.
 - **Scope:**
   - Extend `src/dsh-eda-context/receipt-store.mjs` to store compact parameter/metric summaries alongside existing provenance fields (`source_verified` / `freshness_matched`).
-  - Provide deterministic comparison output (parameter diff + Δmetrics under identical sweep/unit settings) without turning the bridge into a full optimization engine.
+  - Provide deterministic comparison output (`ads_compare_runs`: parameter diff + Δmetrics under strictly identical sweep/unit/query signatures) without turning the bridge into a full optimization engine.
   - Optionally add concise RF preset recipes (insertion loss, return loss, group delay, stability factor) on top of the existing M7B 1-D AC/SP dataset engine.
 - **Live ADS 2027 required?** Core `receipt-store` diff logic and unit tests: **No**; end-to-end multi-run verification in DSH + ADS: **Yes**.
 
+### P2 — ADS 2027 Live Python API Signature Introspection (`ads_inspect_api`)
+- **Inspiration:** `cottman99/ads-agent-bridge` (`sdk_docs.py` local same-version SDK symbol lookup).
+- **Problem:** Even with official `ads-mcp`, models occasionally hallucinate ADS 2027 Python module/method signatures when writing specialized scripts (e.g., under `allowApprovedExecutePython`).
+- **Scope:**
+  - Add a thin, strictly read-only Python query in `src/provider-ads/py/` using built-in `inspect.signature`, `dir()`, and bounded `inspect.getdoc()` against allowlisted `keysight.ads.*` modules inside the live ADS 2027 session (zero offline index or external dependencies).
+- **Live ADS 2027 required?** Python probe & mock tests: **No**; real ADS 2027 module verification: **Yes**.
+
+### P2 — Deterministic RF / DDS / EM Python Helpers (`src/provider-ads/py/`)
+- **Inspiration:** `cottman99/ads-agent-bridge` (`helpers.py`: Momentum EM `adsMomWrapper`, `inspect_citi`, native `.dds` plot generation).
+- **Problem:** High-frequency RF workflows (reading Momentum CITI `.cti` outputs, generating/refreshing native `.dds` S21/S11 + Smith chart pages, or repeatable RF metric helpers) are error-prone when synthesized ad hoc by an LLM.
+- **Scope:**
+  - Incrementally add verified, bounded read/helper templates under `src/provider-ads/py/` driven by real daily UDD needs, keeping write/EM actions behind the existing M7A/M7C approval boundary.
+- **Live ADS 2027 required?** **Yes** — verify each helper against a real disposable ADS 2027 workspace before enabling.
+
 ### P2 — Split `src/dsh-eda-context/index.mjs` by Responsibility
-- **Problem:** `src/dsh-eda-context/index.mjs` (~1,742 lines) combines plugin lifecycle, L0 turn-locking, policy prompt text, and all 12 tool registrations.
+- **Problem:** `src/dsh-eda-context/index.mjs` (~1,749 lines) combines plugin lifecycle, L0 turn-locking, policy prompt text, and tool registrations.
 - **Scope:** Behavior-preserving split into `policy.mjs`, `tools-read.mjs`, `tools-action.mjs`, and thin `index.mjs` wiring.
 - **Live ADS 2027 required?** **No** (covered by M2–M7D unit/integration test suite).
 
@@ -67,7 +81,9 @@ This plan follows [UDD & multi-host Git workflow](udd-workflow.md): keep `main` 
 | Step | Branch / PR | Offline-Ready? | Status |
 |---|---|---|---|
 | 1 | `refactor/split-queries-python-and-ci-ruff` | Yes | Done (PR #20) |
-| 2 | `feat/doctor-cli` | Offline core yes; `--live` needs ADS 2027 | In progress |
-| 3 | `feat/compare-runs-receipts` | Yes (unit tests) | Planned |
-| 4 | `refactor/split-dsh-index` | Yes | Planned |
-| 5 | `feat/honest-rollback` | Needs live ADS 2027 GUI | Planned |
+| 2 | `feat/doctor-cli` | Offline core yes; `--live` needs ADS 2027 | Done (PR #21–#24) |
+| 3 | `feat/compare-runs-receipts` | Yes (unit tests) | In progress |
+| 4 | `feat/ads-api-introspection` | Offline mock yes; live ADS 2027 verify | Planned |
+| 5 | `refactor/split-dsh-index` | Yes | Planned |
+| 6 | `feat/rf-dds-em-helpers` | Needs live ADS 2027 GUI | Planned |
+| 7 | `feat/honest-rollback` | Needs live ADS 2027 GUI | Planned |
