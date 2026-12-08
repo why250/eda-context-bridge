@@ -16,6 +16,7 @@ export {
   buildBoundedDatasetReadQuery,
   buildInspectSchematicEditPlanQuery,
   buildApplyApprovedSchematicPlanQuery,
+  buildRollbackSchematicEditQuery,
   buildInspectSimulationRunPlanQuery,
   buildRunApprovedSimulationQuery,
   buildGetSimulationStatusQuery,

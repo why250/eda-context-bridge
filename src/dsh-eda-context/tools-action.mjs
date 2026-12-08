@@ -344,10 +344,36 @@ export function buildActionTools({
 
       planStore.finalizeExecution(plan.planId, finalStatus, outcome)
 
+      const editReceipt = plan.operations?.length > 0
+        ? {
+            plan_id: plan.planId,
+            pre_modified: plan.preconditions.modified_before,
+            pre_fingerprint_sha256: plan.preconditions.fingerprint_sha256,
+            post_fingerprint_sha256: outcome.post_fingerprint_sha256 ?? null,
+            saved: Boolean(outcome.saved),
+            rollback_eligible: Boolean(
+              finalStatus === 'applied' &&
+              !plan.includeSave &&
+              !outcome.saved &&
+              !plan.preconditions.modified_before &&
+              outcome.post_fingerprint_sha256
+            ),
+            rollback_mode:
+              finalStatus === 'applied' &&
+              !plan.includeSave &&
+              !outcome.saved &&
+              !plan.preconditions.modified_before &&
+              outcome.post_fingerprint_sha256
+                ? 'revert_unsaved'
+                : 'manual_undo',
+          }
+        : undefined
+
       return {
         plan_id: plan.planId,
         outcome: outcome.outcome ?? finalStatus,
         ...outcome,
+        ...(editReceipt ? { edit_receipt: editReceipt } : {}),
       }
     },
   })
@@ -848,10 +874,121 @@ export function buildActionTools({
     },
   })
 
+  const rollbackEditTool = defineReadTool({
+    name: 'ads_rollback_edit',
+    description:
+      'Honest rollback for a previously applied unsaved schematic edit receipt (defaults to the latest applied edit in this session). Performs verified revert_unsaved (dsn.undo / clean revert_design) AFTER native DSH approval ONLY when the design was clean before the edit (modified_before=false), not saved, and post-edit canonical fingerprint still matches; refuses destructive revert and returns manual_undo (Ctrl+Z instructions) whenever pre-existing unsaved user edits or post-edit changes are detected.',
+    parameters: {
+      plan_id: {
+        type: 'string',
+        description: 'Optional plan_id from ads_apply_approved_edits (defaults to the latest unrolled-back applied edit in this session).',
+      },
+    },
+    async execute(args, exec) {
+      const key = sessionKeyFromAgent(exec?.agent)
+      const state = getOrInitSessionState(key)
+      if (!state.enabled) {
+        return { ok: false, rolled_back: false, rollback_mode: 'manual_undo', reason_code: 'context_capture_disabled' }
+      }
+      if (getEffectiveActionMode(key) !== 'approved-only') {
+        return {
+          ok: false,
+          rolled_back: false,
+          rollback_mode: 'manual_undo',
+          reason_code: 'action_mode_read_only',
+          detail: state.actionEnforceabilityReason,
+        }
+      }
+
+      const resolved = resolveProviderForSession(key)
+      const currentBindingKey = resolved.ok ? (resolved.bindingKey ?? null) : null
+      const candidate = planStore.getRollbackCandidate(args.plan_id, key, currentBindingKey)
+
+      if (!candidate.eligibleForRevertUnsaved) {
+        return {
+          ok: false,
+          outcome: 'refused',
+          rolled_back: false,
+          rollback_mode: 'manual_undo',
+          reason_code: candidate.reasonCode,
+          plan_id: candidate.plan?.planId ?? args.plan_id ?? null,
+          instructions:
+            candidate.reason ??
+            'Automatic revert_unsaved is unavailable; use Ctrl+Z in the ADS schematic GUI.',
+        }
+      }
+
+      if (!resolved.ok || !resolved.provider) {
+        return {
+          ok: false,
+          outcome: 'failed_no_change',
+          rolled_back: false,
+          rollback_mode: 'manual_undo',
+          plan_id: candidate.plan.planId,
+          reason_code: resolved.reasonCode ?? 'provider_unavailable',
+        }
+      }
+
+      const plan = candidate.plan
+      let outcome
+      try {
+        outcome = await resolved.provider.rollbackApprovedSchematicEdit({
+          expectedSessionId: plan.adsSessionId,
+          expectedSessionIdentity: plan.sessionIdentity,
+          expectedWorkspace: plan.workspace,
+          library: plan.design.library,
+          cell: plan.design.cell,
+          view: plan.design.view,
+          preconditions: {
+            modified_before: plan.privatePreconditions.modified_before,
+            pre_fingerprint_sha256: candidate.preFingerprintSha256,
+            post_fingerprint_sha256: candidate.postFingerprintSha256,
+            workspace_path_sha256: plan.privatePreconditions.workspace_path_sha256,
+            process_pid: plan.privatePreconditions.process_pid,
+            process_host: plan.privatePreconditions.process_host,
+          },
+          operations: plan.operations.map((op) => ({
+            instance: op.instance,
+            kind: op.kind,
+            parameter: op.parameter,
+            before_value: op.current_value,
+          })),
+          savedAtApply: Boolean(plan.includeSave || plan.outcomeDetails?.saved),
+          signal: exec?.signal,
+        })
+      } catch (err) {
+        outcome = {
+          ok: false,
+          outcome: 'unknown',
+          rolled_back: null,
+          rollback_mode: 'manual_undo',
+          reason_code: 'rollback_unexpected_error',
+          error: String(err?.message ?? err),
+        }
+      }
+
+      planStore.recordEditRollback(plan.planId, key, outcome)
+
+      if (outcome.ok && outcome.rolled_back && state.turnSnapshot && state.turnSnapshot.status === 'connected' && typeof outcome.modified === 'boolean') {
+        state.turnSnapshot = Object.freeze({
+          ...state.turnSnapshot,
+          modified: outcome.modified,
+        })
+        state.contextText = formatSnapshotForContext(state.turnSnapshot)
+      }
+
+      return {
+        plan_id: plan.planId,
+        ...outcome,
+      }
+    },
+  })
+
   return [
     proposeEditsTool,
     proposeSaveTool,
     applyApprovedTool,
+    rollbackEditTool,
     proposeSimulationTool,
     runApprovedSimulationTool,
     getSimulationStatusTool,

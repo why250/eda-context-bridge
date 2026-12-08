@@ -5,6 +5,9 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 ## [Unreleased]
 
 ### Added
+- **Honest Edit Rollback (`ads_rollback_edit`, `src/provider-ads/py/rollback_edit.py`, `plan-store.mjs`, `safety-gate.mjs`, `tools-action.mjs`, `tests/honest-rollback.test.mjs`):**
+  - Attached compact `edit_receipt` metadata (`pre_modified`, `pre_fingerprint_sha256`, `post_fingerprint_sha256`, `rollback_eligible`, `rollback_mode`) to `ads_apply_approved_edits` outcomes.
+  - Implemented `ads_rollback_edit` behind `WRITE_PLAN_TOOLS`, native DSH `{ kind: 'ask' }` approval, and monotonic `ctx.tools.guard`: cleanly executes `revert_unsaved` (`dsn.undo()` with `dsn.revert_design()` clean fallback and exact pre-edit `sha256-canonical-schematic-v1` + read-back verification) ONLY when `modified_before == false`, `!saved`, and live `post_fingerprint_sha256` still matches; refuses destructive revert and returns honest `manual_undo` (`Ctrl+Z`) guidance when pre-existing unsaved user edits existed (`preexisting_unsaved_edits`), the edit was saved (`edit_already_saved`), or the schematic changed post-edit (`design_changed_after_edit`).
 - **RF / DDS / CITI Helpers (`src/provider-ads/py/rf_metrics_helper.py`, `read_citi.py`, `inspect_dds_plan.py`, `generate_dds.py`, `tests/rf-dds-em-helpers.test.mjs`):**
   - Added deterministic RF S-parameter preset recipes (`rf_preset`: `two_port_sp`, `insertion_loss`, `return_loss`, `group_delay`, `stability_factor` $K$/$\mu_1$/$\Delta$) to `ads_read_dataset` (via shared `rf_metrics_helper.py`) and `buildMetricQuerySignature` in `receipt-store.mjs`.
   - Added bounded Momentum/EM CITIfile (`.cti`, `CITIFILE A.01.00` `RI`/`MA`/`DB`, `SEG_LIST`, `VAR_LIST`) discovery in `ads_list_dds` (`citi_files`) and read/RF-metric support in `ads_read_dataset` (`read_citi.py`) with strict workspace path bounds and `64 MiB`/`250,000`-row caps.

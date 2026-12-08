@@ -399,6 +399,44 @@ export function buildApplyApprovedSchematicPlanQuery({
 }
 
 /**
+ * Build the revalidated, honest-rollback query (`revert_unsaved` via `dsn.undo()`
+ * / clean `dsn.revert_design()`) for a previously applied unsaved schematic edit.
+ */
+export function buildRollbackSchematicEditQuery({
+  expectedWorkspace,
+  library,
+  cell,
+  view = 'schematic',
+  preconditions,
+  operations = [],
+  savedAtApply = false,
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: String(expectedWorkspace),
+    library: String(library),
+    cell: String(cell),
+    view: String(view),
+    saved_at_apply: Boolean(savedAtApply),
+    preconditions: {
+      modified_before: Boolean(preconditions.modified_before),
+      pre_fingerprint_sha256: preconditions.pre_fingerprint_sha256 ? String(preconditions.pre_fingerprint_sha256) : null,
+      post_fingerprint_sha256: preconditions.post_fingerprint_sha256 ? String(preconditions.post_fingerprint_sha256) : null,
+      workspace_path_sha256: preconditions.workspace_path_sha256 ? String(preconditions.workspace_path_sha256) : null,
+      process_pid: preconditions.process_pid !== undefined && preconditions.process_pid !== null ? Number(preconditions.process_pid) : null,
+      process_host: preconditions.process_host ? String(preconditions.process_host) : null,
+    },
+    operations: operations.map((op) => ({
+      instance: String(op.instance),
+      kind: op.kind === 'var' ? 'var' : 'param',
+      parameter: String(op.parameter),
+      before_value: String(op.before_value ?? op.current_value),
+    })),
+  })
+
+  return renderPythonQuery('rollback_edit', argsJson)
+}
+
+/**
  * Build a deterministic, read-only query listing opened DDS windows and
  * workspace `.dds` / `.ds` files inside the bound workspace without changing
  * active focus or launching `hpeesofdds`.

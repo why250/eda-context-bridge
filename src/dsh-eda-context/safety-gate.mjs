@@ -18,7 +18,7 @@
 //   while still blocking direct `mcp__*__(execute_python|...)` and shell
 //   `ssh`/`ads-mcp`/`hpeesofsim` bypasses.
 
-import { formatPlanApprovalPrompt } from './plan-store.mjs'
+import { formatPlanApprovalPrompt, formatRollbackApprovalPrompt } from './plan-store.mjs'
 
 const ADS_MCP_SESSION_CONTROL_RE = /^mcp__[^_].*__(start_local_session|connect_session|disconnect_session)$/
 const ADS_MCP_EXECUTE_PYTHON_RE = /^mcp__[^_].*__execute_python$/
@@ -60,6 +60,7 @@ export const WRITE_PLAN_TOOLS = new Set([
   'ads_propose_schematic_edits',
   'ads_propose_save_design',
   'ads_apply_approved_edits',
+  'ads_rollback_edit',
   'ads_propose_simulation_run',
   'ads_run_approved_simulation',
   'ads_propose_dds_plot',
@@ -394,6 +395,31 @@ export function decideToolDispatchGate(exec, internalCallIds, planStore = null, 
     }
   }
 
+  if (exec?.name === 'ads_rollback_edit') {
+    if (!planStore) {
+      return { kind: 'deny', reason: 'EDA Context Bridge gate: plan store unavailable; rollback execution is disabled.' }
+    }
+    const args = parseExecArgs(exec.arguments)
+    const currentBindingKey = typeof options.getBindingKey === 'function'
+      ? options.getBindingKey(sessionKey)
+      : null
+    const candidate = planStore.getRollbackCandidate(args.plan_id, sessionKey, currentBindingKey)
+    if (candidate.eligibleForRevertUnsaved) {
+      const tokenKey = exec.token ?? exec.id ?? exec.callId ?? null
+      if (tokenKey && options.askedTokens) {
+        options.askedTokens.add(tokenKey)
+      }
+      const prompt = formatRollbackApprovalPrompt(candidate)
+      return {
+        kind: 'ask',
+        reason: prompt.reason,
+        displayReason: prompt.displayReason,
+      }
+    }
+    // Non-eligible receipts return manual_undo guidance without mutating ADS.
+    return null
+  }
+
   if (isSimulationCancelCall(exec)) {
     const args = parseExecArgs(exec.arguments)
     const runIdLabel = args.run_id ? String(args.run_id) : 'active simulation'
@@ -444,9 +470,19 @@ export function createMonotonicToolGuard(internalCallIds, planStore = null, opti
       ? options.getActionMode(sessionKey)
       : (options.actionMode ?? 'approved-only')
     const dangerBypass = isDangerFullAccessBypass(exec, options, actionMode)
+    const rollbackNeedsAsk = (() => {
+      if (exec?.name !== 'ads_rollback_edit' || !planStore) return false
+      const args = parseExecArgs(exec.arguments)
+      const currentBindingKey = typeof options.getBindingKey === 'function'
+        ? options.getBindingKey(sessionKey)
+        : null
+      const candidate = planStore.getRollbackCandidate(args.plan_id, sessionKey, currentBindingKey)
+      return Boolean(candidate?.eligibleForRevertUnsaved)
+    })()
     const requiresApproval =
       !dangerBypass &&
       (PLAN_EXECUTION_EXPECTED_KIND.has(exec?.name) ||
+        rollbackNeedsAsk ||
         isSimulationCancelCall(exec) ||
         ADS_MCP_EXECUTE_PYTHON_RE.test(exec?.name))
     if (requiresApproval && options.askedTokens) {
