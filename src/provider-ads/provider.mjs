@@ -32,6 +32,7 @@ import {
   buildInspectSimulationRunPlanQuery,
   buildL0FocusPythonQuery,
   buildListDdsQuery,
+  buildRollbackSchematicEditQuery,
   buildRunApprovedSimulationQuery,
   extractPrefixedJson,
 } from './queries.mjs'
@@ -853,6 +854,90 @@ export class AdsContextProvider {
           : err instanceof CallerAbortedError
             ? 'apply_aborted_unknown_state'
             : 'apply_transport_unknown_state',
+        error: String(err?.message ?? err),
+      }
+    }
+  }
+
+  /**
+   * Execute an explicitly approved honest rollback (`revert_unsaved`) of a
+   * previously applied unsaved schematic edit plan. Refuses destructive revert
+   * if pre-existing unsaved edits existed (`modified_before`), if the edit was
+   * saved, or if the schematic changed after the edit (`manual_undo`).
+   */
+  async rollbackApprovedSchematicEdit({
+    expectedSessionId,
+    expectedSessionIdentity = null,
+    expectedWorkspace,
+    library,
+    cell,
+    view = 'schematic',
+    preconditions,
+    operations = [],
+    savedAtApply = false,
+    signal,
+    timeoutMs,
+  }) {
+    let rollbackDispatched = false
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return {
+              ok: false,
+              outcome: 'failed_no_change',
+              rolled_back: false,
+              rollback_mode: 'manual_undo',
+              status: attached.status,
+              reason_code: attached.reasonCode,
+            }
+          }
+          const sessCheck = this.#checkExpectedSession(attached, expectedSessionId, expectedSessionIdentity)
+          if (!sessCheck.ok) {
+            return {
+              ok: false,
+              outcome: 'invalidated',
+              rolled_back: false,
+              rollback_mode: 'manual_undo',
+              reason_code: sessCheck.reason_code,
+            }
+          }
+          const code = buildRollbackSchematicEditQuery({
+            expectedWorkspace,
+            library,
+            cell,
+            view,
+            preconditions,
+            operations,
+            savedAtApply,
+          })
+          rollbackDispatched = true
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              outcome: 'unknown',
+              rolled_back: null,
+              rollback_mode: 'manual_undo',
+              reason_code: 'rollback_execution_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          return extractPrefixedJson(execData.stdout)
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        outcome: rollbackDispatched ? 'unknown' : 'failed_no_change',
+        rolled_back: rollbackDispatched ? null : false,
+        rollback_mode: 'manual_undo',
+        reason_code: err instanceof TimeoutError
+          ? (rollbackDispatched ? 'rollback_timeout_unknown_state' : 'rollback_preflight_timeout')
+          : 'rollback_transport_error',
         error: String(err?.message ?? err),
       }
     }

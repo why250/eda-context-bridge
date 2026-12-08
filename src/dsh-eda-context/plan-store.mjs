@@ -101,6 +101,21 @@ export function formatPlanApprovalPrompt(plan) {
   }
 }
 
+export function formatRollbackApprovalPrompt(candidate) {
+  const plan = candidate.plan
+  const d = `${plan.design.library}:${plan.design.cell}:${plan.design.view}`
+  const postShort = candidate.postFingerprintSha256 ? String(candidate.postFingerprintSha256).slice(0, 12) : 'unknown'
+  const lines = [
+    `ROLLBACK ADS PID ${plan.adsSessionId} | ${plan.workspace} | ${d} | mode=revert_unsaved | post_fp=${postShort}`,
+    ...plan.operations.map(
+      (op) => `  - ${op.instance}.${op.parameter} (${op.kind}): "${op.proposed_value}" -> "${op.current_value}"`
+    ),
+  ]
+  const en = `Approve honest rollback (revert_unsaved) for ADS edit plan (${plan.planId})?\n${lines.join('\n')}`
+  const zh = `是否批准诚实回滚（revert_unsaved）ADS 修改计划（${plan.planId}）？\n${lines.join('\n')}`
+  return { reason: en, displayReason: { en, zh } }
+}
+
 export class EditPlanStore {
   #plans = new Map()
   #unresolvedBySession = new Map()
@@ -323,6 +338,8 @@ export class EditPlanStore {
       status: 'pending', // 'pending' | 'executing' | 'running' | 'applied' | 'completed' | 'failed' | 'cancelled' | 'rejected' | 'superseded' | 'invalidated' | 'expired' | 'failed_no_change' | 'partial' | 'unknown'
       finalizedAt: null,
       outcomeDetails: null,
+      rolledBackAt: null,
+      rollbackDetails: null,
     }
 
     this.#plans.set(planId, record)
@@ -707,6 +724,165 @@ export class EditPlanStore {
     if (!record) return null
     this.#expireIfNeeded(record)
     return this.toPublicView(record)
+  }
+
+  getRollbackCandidate(planId, sessionKey, currentBindingKey = null) {
+    const unresolved = this.#unresolvedBySession.get(sessionKey)
+    if (unresolved) {
+      return {
+        ok: false,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'unresolved_outcome_reconciliation_required',
+        reason: 'Session has an unresolved outcome requiring read-only reconciliation before rollback.',
+      }
+    }
+    const reqId = String(planId ?? '').trim()
+    let record = null
+    if (reqId) {
+      record = this.#plans.get(reqId) ?? null
+      if (!record) {
+        return {
+          ok: false,
+          eligibleForRevertUnsaved: false,
+          rollbackMode: 'manual_undo',
+          reasonCode: 'unknown_plan_id',
+          reason: `No edit receipt found for plan_id "${reqId}".`,
+        }
+      }
+    } else {
+      for (const r of this.#plans.values()) {
+        if (
+          r.sessionKey === sessionKey &&
+          r.planKind === 'edit' &&
+          r.status === 'applied' &&
+          r.operations.length > 0 &&
+          !r.rolledBackAt
+        ) {
+          record = r
+        }
+      }
+      if (!record) {
+        return {
+          ok: false,
+          eligibleForRevertUnsaved: false,
+          rollbackMode: 'manual_undo',
+          reasonCode: 'no_rollback_target',
+          reason: 'No applied schematic edit receipt available to roll back in this session.',
+        }
+      }
+    }
+
+    if (record.sessionKey !== sessionKey) {
+      return {
+        ok: false,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'plan_session_mismatch',
+        reason: 'Edit receipt belongs to a different session.',
+      }
+    }
+    if (currentBindingKey !== null && record.bindingKey && record.bindingKey !== String(currentBindingKey)) {
+      return {
+        ok: false,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'plan_binding_changed',
+        reason: 'Session binding changed since the edit was applied.',
+      }
+    }
+    if (record.planKind !== 'edit' || !record.operations || record.operations.length === 0) {
+      return {
+        ok: false,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'not_an_edit_plan',
+        reason: 'Only schematic parameter/VAR edit plans can be rolled back via ads_rollback_edit.',
+      }
+    }
+    if (record.status !== 'applied') {
+      return {
+        ok: false,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: `edit_not_applied_${record.status}`,
+        reason: `Edit plan "${record.planId}" has status "${record.status}" and was not applied cleanly.`,
+      }
+    }
+    if (record.rolledBackAt) {
+      return {
+        ok: false,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'edit_already_rolled_back',
+        reason: `Edit plan "${record.planId}" was already rolled back at ${record.rolledBackAt}.`,
+      }
+    }
+
+    const savedAtApply = Boolean(record.includeSave || record.outcomeDetails?.saved)
+    if (savedAtApply) {
+      return {
+        ok: true,
+        plan: record,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'edit_already_saved',
+        reason: 'The edit was saved to disk; automatic revert_unsaved cannot undo a saved commit. Use Ctrl+Z in ADS or propose a compensating edit.',
+      }
+    }
+    if (record.privatePreconditions.modified_before) {
+      return {
+        ok: true,
+        plan: record,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'preexisting_unsaved_edits',
+        reason: 'Pre-existing unsaved user edits were present before this edit (modified_before=true); refusing destructive revert. Use Ctrl+Z in the ADS schematic GUI.',
+      }
+    }
+    const postFp = record.outcomeDetails?.post_fingerprint_sha256 ?? null
+    if (!postFp || !record.privatePreconditions.fingerprint_sha256) {
+      return {
+        ok: true,
+        plan: record,
+        eligibleForRevertUnsaved: false,
+        rollbackMode: 'manual_undo',
+        reasonCode: 'post_edit_fingerprint_unavailable',
+        reason: 'Missing canonical pre/post schematic fingerprint in edit receipt; use Ctrl+Z in the ADS schematic GUI.',
+      }
+    }
+    return {
+      ok: true,
+      plan: record,
+      eligibleForRevertUnsaved: true,
+      rollbackMode: 'revert_unsaved',
+      preFingerprintSha256: record.privatePreconditions.fingerprint_sha256,
+      postFingerprintSha256: postFp,
+    }
+  }
+
+  recordEditRollback(planId, sessionKey, rollbackOutcome) {
+    const record = this.#plans.get(String(planId ?? '').trim())
+    if (!record || record.sessionKey !== sessionKey) return
+    if (rollbackOutcome?.ok && rollbackOutcome?.rolled_back === true) {
+      record.rolledBackAt = new Date(this.#nowFn()).toISOString()
+      record.rollbackDetails = rollbackOutcome
+    } else if (rollbackOutcome?.outcome === 'unknown' || rollbackOutcome?.rolled_back === null) {
+      this.#unresolvedBySession.set(sessionKey, Object.freeze({
+        planId: record.planId,
+        planKind: record.planKind,
+        outcome: 'unknown',
+        adsSessionId: record.adsSessionId,
+        workspace: record.workspace,
+        design: record.design,
+        includeSave: record.includeSave,
+        operations: record.operations,
+        simConfig: null,
+        runId: null,
+        reasonCode: rollbackOutcome?.reason_code ?? 'rollback_unknown',
+        recordedAt: new Date(this.#nowFn()).toISOString(),
+      }))
+    }
   }
 
   toPublicView(record) {

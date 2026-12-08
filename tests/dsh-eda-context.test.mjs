@@ -478,6 +478,7 @@ test('split dsh-eda-context modules preserve EDA_CONTEXT_POLICY re-export and ex
     'ads_propose_schematic_edits',
     'ads_propose_save_design',
     'ads_apply_approved_edits',
+    'ads_rollback_edit',
     'ads_propose_simulation_run',
     'ads_run_approved_simulation',
     'ads_get_simulation_status',
