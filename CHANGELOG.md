@@ -5,6 +5,7 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 ## [Unreleased]
 
 ### Added
+- **Environment & Deployment Diagnostics CLI (`npm run doctor`, `src/dsh-eda-context/doctor.mjs` & `cli-doctor.mjs`):** Zero-dependency offline diagnostics validating Node.js version, `.gitignore` privacy hygiene, `.mcp.json` SSH flags (`-T`, `BatchMode=yes`), `.local/eda-context-binding.json`, and `.local/eda-context.overlay.yml` (placeholders, `actionMode` alignment, and `approved-only` disabled tool rows), plus opt-in read-only `--live` SSH stdout banner cleanliness and `ads-mcp` `list_sessions` binding probes and `--json` output (`tests/doctor.test.mjs`).
 - **Post-v0.6.0 UDD Improvement Plan (`docs/improvement-plan.md`):** Prioritized backlog separating offline-verifiable work from live ADS 2027 GUI acceptance.
 - **Python Linting in CI (`ruff.toml`, `.github/workflows/ci.yml`):** Added `ruff check probes/ads-context src/provider-ads/py` (`E4/E7/E9/F` with ADS runtime builtins `de`, `db`, `ael`) and a new AST/template expansion test (`tests/queries-python.test.mjs`).
 - **Extracted ADS Python Query Modules (`src/provider-ads/py/*.py`):** Split all 15 embedded Python helper/query blocks out of `src/provider-ads/queries.mjs` (4,379 lines -> ~340 lines) into standalone `.py` files loaded via `node:fs` with zero new npm dependencies and removed an unused `math` import in `read_dds.py`.
