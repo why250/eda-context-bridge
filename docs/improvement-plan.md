@@ -84,6 +84,6 @@ This plan follows [UDD & multi-host Git workflow](udd-workflow.md): keep `main` 
 | 2 | `feat/doctor-cli` | Offline core yes; `--live` needs ADS 2027 | Done (PR #21–#24) |
 | 3 | `feat/compare-runs-receipts` | Yes (unit tests) | Done (PR #25) |
 | 4 | `feat/ads-api-introspection` | Offline mock yes; live ADS 2027 verify | Done (PR #26) |
-| 5 | `refactor/split-dsh-index` | Yes | In progress |
-| 6 | `feat/rf-dds-em-helpers` | Needs live ADS 2027 GUI | Planned |
+| 5 | `refactor/split-dsh-index` | Yes | Done (PR #27) |
+| 6 | `feat/rf-dds-em-helpers` | Needs live ADS 2027 GUI | Done |
 | 7 | `feat/honest-rollback` | Needs live ADS 2027 GUI | Planned |

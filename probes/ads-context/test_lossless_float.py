@@ -112,6 +112,9 @@ class TestLosslessFloatSerialization(unittest.TestCase):
                     "max_rows": 1000,
                 })
                 # Stub provenance helper calls preserving 4-space function indentation
+                rf_helper = (PY_DIR / "rf_metrics_helper.py").read_text(encoding="utf-8").replace("\r\n", "\n")
+                rf_helper_indented = "\n".join(("    " + ln if ln else "") for ln in rf_helper.splitlines())
+                code = code.replace("    # __INCLUDE:rf_metrics_helper__", rf_helper_indented)
                 code = code.replace("    # __INCLUDE:schematic_fingerprint_helper__", "")
                 code = code.replace(
                     "    # __INCLUDE:result_provenance_helper__",

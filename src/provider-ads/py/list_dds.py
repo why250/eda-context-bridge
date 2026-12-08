@@ -88,6 +88,28 @@ finally:
     disk_ds = sorted(data_dir.glob("*.ds")) if data_dir.exists() else []
     datasets = [{"name": p.stem, "file_name": p.name} for p in disk_ds[:max_files]]
 
+    citi_candidates = []
+    citi_seen = set()
+    for base_dir in (ws_path, data_dir, ws_path / "simulation"):
+        if not base_dir.exists():
+            continue
+        pattern_iter = base_dir.rglob("*.cti") if base_dir.name == "simulation" else base_dir.glob("*.cti")
+        for cp in sorted(pattern_iter):
+            try:
+                rel = str(cp.relative_to(ws_path)).replace("\\", "/")
+            except Exception:
+                continue
+            if rel in citi_seen:
+                continue
+            citi_seen.add(rel)
+            citi_candidates.append({"name": cp.stem, "file_name": cp.name, "relative_path": rel})
+            if len(citi_candidates) > max_files:
+                break
+        if len(citi_candidates) > max_files:
+            break
+    citi_truncated = len(citi_candidates) > max_files
+    citi_files = citi_candidates[:max_files]
+
     _emit({
         "ok": True,
         "workspace": ws_name,
@@ -95,13 +117,16 @@ finally:
             "open_dds": len(open_map),
             "workspace_dds": len(disk_dds),
             "datasets": len(disk_ds),
+            "citi_files": len(citi_files),
         },
         "truncated": {
             "dds": (len(open_map) + len(disk_dds)) > max_files and len(entries) >= max_files,
             "datasets": len(disk_ds) > max_files,
+            "citi_files": citi_truncated,
         },
         "dds_files": entries,
         "datasets": datasets,
+        "citi_files": citi_files,
     })
 
 try:

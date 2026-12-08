@@ -318,7 +318,7 @@ export function buildReadTools({
   const listDdsTool = defineReadTool({
     name: 'ads_list_dds',
     description:
-      'List available .ds simulation datasets (in data/), currently opened DDS result displays (and their pages/default datasets), and workspace .dds files inside the bound ADS workspace without changing active focus.',
+      'List available .ds simulation datasets (in data/), Momentum/EM CITI .cti files, currently opened DDS result displays (and their pages/default datasets), and workspace .dds files inside the bound ADS workspace without changing active focus.',
     parameters: {
       max_files: {
         type: 'integer',
@@ -420,12 +420,12 @@ export function buildReadTools({
   const readDatasetTool = defineReadTool({
     name: 'ads_read_dataset',
     description:
-      'Read bounded numerical summary statistics, provenance/freshness association, uniformly sampled data rows, and optional deterministic 1-D AC/SP frequency metrics (peak, min, reference gain, -3 dB crossing, frequency lookups) from a simulation .ds dataset inside the bound ADS workspace without changing active focus.',
+      'Read bounded numerical summary statistics, provenance/freshness association, uniformly sampled data rows, and optional deterministic 1-D AC/SP frequency metrics or RF S-parameter presets (insertion loss, return loss, group delay, stability factor K/mu1) from a simulation .ds dataset or Momentum/EM CITI .cti file inside the bound ADS workspace without changing active focus.',
     parameters: {
       dataset_name: {
         type: 'string',
         required: true,
-        description: 'Dataset name or filename (e.g. "PA_Core" or "PA_Core.ds").',
+        description: 'Dataset name, filename, or workspace-relative .cti path (e.g. "PA_Core", "PA_Core.ds", or "simulation/em.cti").',
       },
       block_name: {
         type: 'string',
@@ -446,6 +446,11 @@ export function buildReadTools({
       metric_variable: {
         type: 'string',
         description: 'Optional dependent variable name for exact full-resolution 1-D frequency metric extraction (e.g. "S(2,1)", "Vout", "IDS.i").',
+      },
+      rf_preset: {
+        type: 'string',
+        enum: ['two_port_sp', 'insertion_loss', 'return_loss', 'group_delay', 'stability_factor'],
+        description: 'Optional deterministic RF S-parameter preset recipe computed over the 1-D frequency slice (disambiguated by condition_json when multi-sweep).',
       },
       condition_json: {
         type: 'string',
@@ -533,6 +538,7 @@ export function buildReadTools({
         expectedWorkspace: expectedWs,
         expectedReceipt,
         metricVariable: args.metric_variable ?? null,
+        rfPreset: args.rf_preset ?? null,
         condition: parsedCondition,
         targetFreqsHz: parsedFreqs,
         representation: args.representation ?? 'auto',

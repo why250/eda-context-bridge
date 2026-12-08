@@ -36,14 +36,17 @@ def _open_design_for_read(lib_name, cell_name, view_name):
             if wt is None:
                 continue
             for w in app.find_windows_by_type(wt):
-                if bool(w.is_valid()) and bool(app.is_design_window(w)):
-                    wd = app.get_design_in_uu_from_window(w)
-                    if (
-                        str(wd.lib_name) == lib_name
-                        and str(wd.cell_name) == cell_name
-                        and str(wd.view_name) == view_name
-                    ):
-                        return wd, bool(ael.call.db_design_is_modified(wd)), "live_editor"
+                try:
+                    if bool(w.is_valid()) and bool(app.is_design_window(w)):
+                        wd = app.get_design_in_uu_from_window(w)
+                        if (
+                            str(wd.lib_name) == lib_name
+                            and str(wd.cell_name) == cell_name
+                            and str(wd.view_name) == view_name
+                        ):
+                            return wd, bool(ael.call.db_design_is_modified(wd)), "live_editor"
+                except Exception:
+                    continue
     if bool(de.cellview_exists(lib_name, cell_name, view_name)):
         d = de.db_uu.open_design((lib_name, cell_name, view_name), de.db.DesignMode.READ_ONLY)
         return d, False, "saved_db"
@@ -135,16 +138,19 @@ def _discover_candidate_designs(stem):
             if wt is None:
                 continue
             for dw in app.find_windows_by_type(wt):
-                if bool(dw.is_valid()) and bool(app.is_design_window(dw)):
-                    dd = app.get_design_in_uu_from_window(dw)
-                    if str(dd.cell_name) == stem:
-                        k = (str(dd.lib_name), str(dd.cell_name), str(dd.view_name))
-                        candidates[k] = {
-                            "library": k[0],
-                            "cell": k[1],
-                            "view": k[2],
-                            "open_in_editor": True,
-                        }
+                try:
+                    if bool(dw.is_valid()) and bool(app.is_design_window(dw)):
+                        dd = app.get_design_in_uu_from_window(dw)
+                        if str(dd.cell_name) == stem:
+                            k = (str(dd.lib_name), str(dd.cell_name), str(dd.view_name))
+                            candidates[k] = {
+                                "library": k[0],
+                                "cell": k[1],
+                                "view": k[2],
+                                "open_in_editor": True,
+                            }
+                except Exception:
+                    continue
     try:
         libs = list(de.get_open_writable_library_names()) if hasattr(de, "get_open_writable_library_names") else []
     except Exception:

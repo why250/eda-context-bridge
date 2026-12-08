@@ -23,9 +23,11 @@ import {
   buildBoundedDdsReadQuery,
   buildBoundedLayoutReadQuery,
   buildBoundedSchematicReadQuery,
+  buildGenerateDdsPlotQuery,
   buildGetSimulationStatusQuery,
   buildInspectApiQuery,
   validateInspectApiTarget,
+  buildInspectDdsPlotPlanQuery,
   buildInspectSchematicEditPlanQuery,
   buildInspectSimulationRunPlanQuery,
   buildL0FocusPythonQuery,
@@ -565,6 +567,7 @@ export class AdsContextProvider {
     expectedWorkspace = null,
     expectedReceipt = null,
     metricVariable = null,
+    rfPreset = null,
     condition = null,
     targetFreqsHz = null,
     representation = 'auto',
@@ -599,6 +602,7 @@ export class AdsContextProvider {
           maxBlocks,
           expectedReceipt,
           metricVariable,
+          rfPreset,
           condition,
           targetFreqsHz,
           representation,
@@ -1217,6 +1221,163 @@ export class AdsContextProvider {
           : err instanceof CallerAbortedError
             ? 'api_introspection_aborted'
             : 'api_introspection_transport_error',
+        error: String(err?.message ?? err),
+      }
+    }
+  }
+
+  /**
+   * Read-only pre-flight inspection for minting a bounded native `.dds` plot
+   * or page creation plan against a dataset in the bound workspace.
+   */
+  async inspectDdsPlotPlan({
+    expectedWorkspace,
+    datasetName,
+    ddsName = null,
+    mode = 'create_new',
+    pageName = 'RF_Summary',
+    preset = 'two_port_sp',
+    plotType = null,
+    traces = null,
+    title = null,
+    allowOverwrite = false,
+    signal,
+    timeoutMs,
+  }) {
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return {
+              ok: false,
+              status: attached.status,
+              reason_code: attached.reasonCode,
+            }
+          }
+          const wsGuard = expectedWorkspace ?? this.#binding.workspace ?? attached.sessionInfo?.workspace_name ?? null
+          const code = buildInspectDdsPlotPlanQuery({
+            expectedWorkspace: wsGuard,
+            datasetName,
+            ddsName,
+            mode,
+            pageName,
+            preset,
+            plotType,
+            traces,
+            title,
+            allowOverwrite,
+          })
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              status: 'unavailable',
+              reason_code: 'dds_plan_inspect_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          const parsed = extractPrefixedJson(execData.stdout)
+          if (!parsed?.ok) {
+            return {
+              ...parsed,
+              session_id: attached.sessionId,
+            }
+          }
+          const pre = parsed.preconditions ?? {}
+          return {
+            ...parsed,
+            session_id: attached.sessionId,
+            session_identity: {
+              session_id: attached.sessionId,
+              host: attached.sessionInfo?.host ? String(attached.sessionInfo.host) : null,
+              rpyc_port: attached.sessionInfo?.rpyc_port !== undefined && attached.sessionInfo?.rpyc_port !== null
+                ? Number(attached.sessionInfo.rpyc_port)
+                : null,
+              workspace_path_sha256: pre.workspace_path_sha256,
+              process_pid: pre.process_pid ?? null,
+              process_host: pre.process_host ?? null,
+            },
+          }
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        reason_code: err instanceof TimeoutError
+          ? 'dds_plan_inspect_timeout'
+          : err instanceof CallerAbortedError
+            ? 'dds_plan_inspect_aborted'
+            : 'dds_plan_inspect_transport_error',
+        error: String(err?.message ?? err),
+      }
+    }
+  }
+
+  /**
+   * Execute an explicitly approved single-use `.dds` plot/page generation plan.
+   */
+  async applyApprovedDdsPlotPlan({
+    expectedSessionId,
+    expectedWorkspace,
+    preconditions,
+    ddsConfig,
+    signal,
+    timeoutMs,
+  }) {
+    let dispatched = false
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return {
+              ok: false,
+              outcome: 'failed_no_change',
+              created: false,
+              status: attached.status,
+              reason_code: attached.reasonCode,
+            }
+          }
+          if (expectedSessionId && String(attached.sessionId) !== String(expectedSessionId)) {
+            return {
+              ok: false,
+              outcome: 'invalidated',
+              created: false,
+              reason_code: 'session_id_changed_since_plan',
+            }
+          }
+          const code = buildGenerateDdsPlotQuery({
+            expectedWorkspace,
+            preconditions,
+            ddsConfig,
+          })
+          dispatched = true
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              outcome: 'unknown',
+              created: null,
+              reason_code: 'dds_generate_execution_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          return extractPrefixedJson(execData.stdout)
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        outcome: dispatched ? 'unknown' : 'failed_no_change',
+        created: dispatched ? null : false,
+        reason_code: err instanceof TimeoutError
+          ? (dispatched ? 'dds_generate_timeout_unknown_state' : 'dds_generate_preflight_timeout')
+          : 'dds_generate_transport_error',
         error: String(err?.message ?? err),
       }
     }

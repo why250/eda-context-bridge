@@ -18,6 +18,8 @@ import {
   buildRunApprovedSimulationQuery,
   buildGetSimulationStatusQuery,
   buildInspectApiQuery,
+  buildInspectDdsPlotPlanQuery,
+  buildGenerateDdsPlotQuery,
 } from '../src/provider-ads/queries.mjs'
 
 const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
@@ -74,6 +76,25 @@ function buildAllSampleQueries() {
     }),
     get_sim_status: buildGetSimulationStatusQuery({ expectedWorkspace: 'Synth_wrk', runId: 'run_001' }),
     inspect_api: buildInspectApiQuery({ module: 'keysight.ads.de', symbol: 'open_design', filter: 'open' }),
+    read_citi: buildBoundedDatasetReadQuery({ expectedWorkspace: 'Synth_wrk', datasetName: 'em_model.cti', rfPreset: 'two_port_sp' }),
+    inspect_dds_plan: buildInspectDdsPlotPlanQuery({ expectedWorkspace: 'Synth_wrk', datasetName: 'LNA_TB' }),
+    generate_dds: buildGenerateDdsPlotQuery({
+      expectedWorkspace: 'Synth_wrk',
+      preconditions: { workspace_path_sha256: 'ws-sha', process_pid: 1234, process_host: 'host' },
+      ddsConfig: {
+        dds_name: 'LNA_TB__rf',
+        file_name: 'LNA_TB__rf.dds',
+        dataset_name: 'LNA_TB',
+        dataset_sha256: 'ds-sha',
+        mode: 'create_new',
+        page_name: 'RF_Summary',
+        preset: 'two_port_sp',
+        plot_type: 'both',
+        title: 'LNA Summary',
+        rect_traces: ['dB(S(2,1))'],
+        smith_traces: ['S(1,1)'],
+      },
+    }),
   }
 }
 
@@ -92,7 +113,7 @@ test('all assembled ADS Python queries expand cleanly and parse as valid Python 
       'import ast, pathlib, sys',
       'd = pathlib.Path(sys.argv[1])',
       'files = sorted(d.glob("*.py"))',
-      'assert len(files) == 12, f"expected 12 files, got {len(files)}"',
+      'assert len(files) == 15, f"expected 15 files, got {len(files)}"',
       'for p in files:',
       '    ast.parse(p.read_text(encoding="utf-8"), filename=str(p))',
     ].join('\n')

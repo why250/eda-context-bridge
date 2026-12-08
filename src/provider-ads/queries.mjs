@@ -456,6 +456,14 @@ export function buildBoundedDdsReadQuery({
  * the bound workspace (`data/<name>.ds`), returning varblock names, sweep/column
  * summary statistics, and uniformly downsampled rows.
  */
+export const ALLOWED_RF_PRESETS = new Set([
+  'two_port_sp',
+  'insertion_loss',
+  'return_loss',
+  'group_delay',
+  'stability_factor',
+])
+
 export function buildBoundedDatasetReadQuery({
   expectedWorkspace = null,
   datasetName,
@@ -465,6 +473,7 @@ export function buildBoundedDatasetReadQuery({
   maxBlocks = 4,
   expectedReceipt = null,
   metricVariable = null,
+  rfPreset = null,
   condition = null,
   targetFreqsHz = null,
   representation = 'auto',
@@ -492,6 +501,9 @@ export function buildBoundedDatasetReadQuery({
 
   const refModeNorm = ['low_freq', 'peak', 'at_freq'].includes(referenceMode) ? referenceMode : 'low_freq'
   const interpNorm = interp === 'exact_only' ? 'exact_only' : 'linear'
+  const rfPresetNorm = rfPreset && ALLOWED_RF_PRESETS.has(String(rfPreset).trim())
+    ? String(rfPreset).trim()
+    : null
 
   const argsJson = JSON.stringify({
     expected_workspace: expectedWorkspace,
@@ -506,6 +518,7 @@ export function buildBoundedDatasetReadQuery({
     metric_variable: metricVariable !== null && metricVariable !== undefined && String(metricVariable).trim() !== ''
       ? String(metricVariable).trim()
       : null,
+    rf_preset: rfPresetNorm,
     condition: condition && typeof condition === 'object' && !Array.isArray(condition) ? condition : null,
     target_freqs_hz: freqTargets,
     representation: repNorm,
@@ -522,7 +535,10 @@ export function buildBoundedDatasetReadQuery({
     max_rows: Math.max(10, Math.min(2000000, Number(maxRows) || 250000)),
   })
 
-  return renderPythonQuery('read_dataset', argsJson)
+  const templateName = String(datasetName ?? '').trim().toLowerCase().endsWith('.cti')
+    ? 'read_citi'
+    : 'read_dataset'
+  return renderPythonQuery(templateName, argsJson)
 }
 
 /**
@@ -678,4 +694,83 @@ export function buildInspectApiQuery({
   })
 
   return renderPythonQuery('inspect_api', argsJson)
+}
+
+/**
+ * Read-only pre-flight inspection for generating or adding a native RF `.dds`
+ * Data Display page from a dataset inside the bound workspace.
+ */
+export function buildInspectDdsPlotPlanQuery({
+  expectedWorkspace,
+  datasetName,
+  ddsName = null,
+  mode = 'create_new',
+  pageName = 'RF_Summary',
+  preset = 'two_port_sp',
+  plotType = null,
+  traces = null,
+  title = null,
+  allowOverwrite = false,
+}) {
+  const traceList = Array.isArray(traces)
+    ? traces.map((t) => String(t).trim()).filter(Boolean).slice(0, 12)
+    : typeof traces === 'string' && traces.trim()
+      ? traces.split(',').map((t) => t.trim()).filter(Boolean).slice(0, 12)
+      : []
+
+  const argsJson = JSON.stringify({
+    expected_workspace: expectedWorkspace ? String(expectedWorkspace) : null,
+    dataset_name: String(datasetName),
+    dds_name: ddsName !== null && ddsName !== undefined && String(ddsName).trim() !== ''
+      ? String(ddsName).trim()
+      : null,
+    mode: mode === 'add_page' ? 'add_page' : 'create_new',
+    page_name: pageName !== null && pageName !== undefined && String(pageName).trim() !== ''
+      ? String(pageName).trim()
+      : 'RF_Summary',
+    preset: preset === 'custom' ? 'custom' : 'two_port_sp',
+    plot_type: ['rect', 'smith', 'both'].includes(plotType) ? plotType : null,
+    traces: traceList,
+    title: title !== null && title !== undefined && String(title).trim() !== '' ? String(title).trim() : null,
+    allow_overwrite: Boolean(allowOverwrite),
+  })
+
+  return renderPythonQuery('inspect_dds_plan', argsJson)
+}
+
+/**
+ * Execute an approved native `.dds` plot/page generation plan inside ADS 2027.
+ */
+export function buildGenerateDdsPlotQuery({
+  expectedWorkspace,
+  preconditions,
+  ddsConfig,
+}) {
+  const argsJson = JSON.stringify({
+    expected_workspace: String(expectedWorkspace),
+    preconditions: {
+      workspace_path_sha256: String(preconditions.workspace_path_sha256),
+      process_pid: preconditions.process_pid !== undefined && preconditions.process_pid !== null
+        ? Number(preconditions.process_pid)
+        : null,
+      process_host: preconditions.process_host ? String(preconditions.process_host) : null,
+    },
+    dds_config: {
+      dds_name: String(ddsConfig.dds_name),
+      file_name: String(ddsConfig.file_name),
+      dataset_name: String(ddsConfig.dataset_name),
+      dataset_sha256: String(ddsConfig.dataset_sha256),
+      mode: ddsConfig.mode === 'add_page' ? 'add_page' : 'create_new',
+      page_name: String(ddsConfig.page_name),
+      preset: ddsConfig.preset === 'custom' ? 'custom' : 'two_port_sp',
+      plot_type: String(ddsConfig.plot_type ?? 'both'),
+      title: String(ddsConfig.title ?? ''),
+      rect_traces: Array.isArray(ddsConfig.rect_traces) ? ddsConfig.rect_traces : [],
+      smith_traces: Array.isArray(ddsConfig.smith_traces) ? ddsConfig.smith_traces : [],
+      allow_overwrite: Boolean(ddsConfig.allow_overwrite),
+      open_in_dds: Boolean(ddsConfig.open_in_dds),
+    },
+  })
+
+  return renderPythonQuery('generate_dds', argsJson)
 }

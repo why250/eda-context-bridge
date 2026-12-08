@@ -62,11 +62,14 @@ export const WRITE_PLAN_TOOLS = new Set([
   'ads_apply_approved_edits',
   'ads_propose_simulation_run',
   'ads_run_approved_simulation',
+  'ads_propose_dds_plot',
+  'ads_apply_approved_dds',
 ])
 
 const PLAN_EXECUTION_EXPECTED_KIND = new Map([
   ['ads_apply_approved_edits', 'edit'],
   ['ads_run_approved_simulation', 'simulation_run'],
+  ['ads_apply_approved_dds', 'dds_generate'],
 ])
 
 function isSimulationCancelCall(exec) {
@@ -331,12 +334,15 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
       return { kind: 'deny', reason: check.reason }
     }
     if (check.plan.planKind !== expectedKind) {
+      const kindLabels = {
+        simulation_run: 'simulation run plan',
+        dds_generate: 'DDS plot plan',
+        edit: 'edit/save plan',
+      }
+      const label = kindLabels[check.plan.planKind] ?? `${check.plan.planKind} plan`
       return {
         kind: 'deny',
-        reason:
-          expectedKind === 'simulation_run'
-            ? `EDA Context Bridge gate: plan "${check.plan.planId}" is an edit/save plan and cannot be executed via ads_run_approved_simulation.`
-            : `EDA Context Bridge gate: plan "${check.plan.planId}" is a simulation run plan and cannot be executed via ads_apply_approved_edits.`,
+        reason: `EDA Context Bridge gate: plan "${check.plan.planId}" is a ${label} and cannot be executed via ${exec.name}.`,
       }
     }
   }
