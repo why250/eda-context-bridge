@@ -30,7 +30,7 @@ import {
   EditPlanStore,
   MAX_PLAN_OPERATIONS,
 } from './plan-store.mjs'
-import { RunReceiptStore } from './receipt-store.mjs'
+import { RunReceiptStore, compareRunReceipts } from './receipt-store.mjs'
 import { isLiveDangerFullAccessSession, registerSafetyGate } from './safety-gate.mjs'
 import { defineReadTool } from './tool-helper.mjs'
 import { registerWebRoutes } from './web-routes.mjs'
@@ -1288,6 +1288,23 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
           interp: args.interp ?? 'linear',
           signal: exec?.signal,
         })
+        if (expectedReceipt && result?.ok && result?.metric_analysis && result.metric_analysis.ok !== false && args.metric_variable) {
+          getReceiptStoreForSession(key).recordMetricSnapshot({
+            receiptId: expectedReceipt.receipt_id,
+            workspace: expectedWs,
+            metricAnalysis: result.metric_analysis,
+            queryParams: {
+              metric_variable: args.metric_variable,
+              condition: parsedCondition,
+              representation: args.representation ?? 'auto',
+              already_db: Boolean(args.already_db),
+              reference_mode: args.reference_mode ?? 'low_freq',
+              reference_freq_hz: args.reference_freq_hz ?? null,
+              cutoff_drop_db: args.cutoff_drop_db ?? 3.0,
+              interp: args.interp ?? 'linear',
+            },
+          })
+        }
         return {
           ...result,
           active_document_unchanged: state.turnSnapshot?.active_design ?? state.turnSnapshot?.active_dds ?? null,
@@ -1583,6 +1600,65 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     })
 
+    const compareRunsTool = defineReadTool({
+      name: 'ads_compare_runs',
+      description:
+        'Read-only server-side comparison of two recorded RunReceiptStore simulation runs (by receipt_id or dataset_name). Returns deterministic design provenance checks, parameter diffs (when recorded), and exact metric deltas for identically-queried M7B ads_read_dataset metrics without extra ADS round-trips. Pass list_recent=true (or omit run_a/run_b) to list recent recorded receipts.',
+      parameters: {
+        run_a: {
+          type: 'string',
+          description: 'Baseline run reference (receipt_id or dataset_name stem).',
+        },
+        run_b: {
+          type: 'string',
+          description: 'Candidate run reference (receipt_id or dataset_name stem).',
+        },
+        metric_variable: {
+          type: 'string',
+          description: 'Optional metric variable filter (e.g. "S(2,1)").',
+        },
+        list_recent: {
+          type: 'boolean',
+          description: 'If true (or if run_a/run_b are omitted), list recent recorded receipts in the bound workspace.',
+        },
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        const expectedWs = state.turnSnapshot?.workspace ?? null
+        const store = getReceiptStoreForSession(key)
+
+        if (args.list_recent || (!args.run_a && !args.run_b)) {
+          const all = store.listReceipts()
+            .filter((r) => !expectedWs || !r.workspace || r.workspace === expectedWs)
+            .slice(-20)
+            .reverse()
+            .map((r) => ({
+              receipt_id: r.receipt_id,
+              dataset_name: r.dataset_name,
+              input_design: r.input_design,
+              input_fingerprint_sha256: r.input_fingerprint_sha256,
+              completed_at: r.completed_at,
+              run_status: r.run_status,
+              has_parameter_snapshot: Boolean(r.parameter_snapshot),
+              recorded_metric_variables: [
+                ...new Set((r.recorded_metrics ?? []).map((m) => m?.query?.metric_variable).filter(Boolean)),
+              ],
+            }))
+          return { ok: true, workspace: expectedWs, receipts: all }
+        }
+
+        if (!args.run_a || !args.run_b) {
+          return { ok: false, reason_code: 'both_run_a_and_run_b_required' }
+        }
+        const receiptA = store.findReceipt(args.run_a, { workspace: expectedWs })
+        const receiptB = store.findReceipt(args.run_b, { workspace: expectedWs })
+        return compareRunReceipts(receiptA, receiptB, {
+          metricVariable: args.metric_variable ?? null,
+        })
+      },
+    })
+
     return [
       statusTool,
       readSchematicTool,
@@ -1590,6 +1666,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       listDdsTool,
       readDdsTool,
       readDatasetTool,
+      compareRunsTool,
       proposeEditsTool,
       proposeSaveTool,
       applyApprovedTool,
