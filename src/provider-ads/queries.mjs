@@ -616,3 +616,66 @@ export function buildGetSimulationStatusQuery({
 
   return renderPythonQuery('get_sim_status', argsJson)
 }
+
+export const ALLOWED_API_MODULE_RE = /^keysight\.ads(?:\.[A-Za-z][A-Za-z0-9_]*)*$/
+export const ALLOWED_API_SYMBOL_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$/
+
+export function validateInspectApiTarget({ module: moduleName, symbol = null } = {}) {
+  const mod = typeof moduleName === 'string' ? moduleName.trim() : ''
+  if (!mod || mod.length > 160 || mod.split('.').length > 8 || !ALLOWED_API_MODULE_RE.test(mod)) {
+    return {
+      ok: false,
+      reason_code: 'invalid_module_allowlist',
+      error: 'Only public keysight.ads.* module paths are allowlisted for API introspection.',
+    }
+  }
+  const sym = symbol !== null && symbol !== undefined ? String(symbol).trim() : ''
+  if (sym) {
+    const parts = sym.split('.')
+    if (sym.length > 160 || parts.length > 6 || !ALLOWED_API_SYMBOL_RE.test(sym)) {
+      return {
+        ok: false,
+        reason_code: 'invalid_symbol_path',
+        error: 'Symbol path must be a dotted public identifier (no private/dunder segments, max depth 6).',
+      }
+    }
+  }
+  return {
+    ok: true,
+    module: mod,
+    symbol: sym || null,
+  }
+}
+
+/**
+ * Build a strictly read-only live ADS Python API introspection query using
+ * `inspect.signature`, `dir()`, and bounded `inspect.getdoc()` against
+ * allowlisted `keysight.ads.*` modules.
+ */
+export function buildInspectApiQuery({
+  module: moduleName,
+  symbol = null,
+  filter = null,
+  includeSignatures = true,
+  maxMembers = 50,
+  maxDocChars = 1200,
+}) {
+  const checked = validateInspectApiTarget({ module: moduleName, symbol })
+  if (!checked.ok) {
+    const err = new Error(checked.error)
+    err.code = checked.reason_code
+    throw err
+  }
+  const argsJson = JSON.stringify({
+    module: checked.module,
+    symbol: checked.symbol,
+    filter: filter !== null && filter !== undefined && String(filter).trim() !== ''
+      ? String(filter).trim()
+      : null,
+    include_signatures: includeSignatures !== false,
+    max_members: Math.max(1, Math.min(200, Number(maxMembers) || 50)),
+    max_doc_chars: Math.max(0, Math.min(4000, maxDocChars === 0 ? 0 : (Number(maxDocChars) || 1200))),
+  })
+
+  return renderPythonQuery('inspect_api', argsJson)
+}

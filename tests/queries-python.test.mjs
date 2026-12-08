@@ -17,6 +17,7 @@ import {
   buildInspectSimulationRunPlanQuery,
   buildRunApprovedSimulationQuery,
   buildGetSimulationStatusQuery,
+  buildInspectApiQuery,
 } from '../src/provider-ads/queries.mjs'
 
 const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
@@ -72,6 +73,7 @@ function buildAllSampleQueries() {
       runId: 'run_001',
     }),
     get_sim_status: buildGetSimulationStatusQuery({ expectedWorkspace: 'Synth_wrk', runId: 'run_001' }),
+    inspect_api: buildInspectApiQuery({ module: 'keysight.ads.de', symbol: 'open_design', filter: 'open' }),
   }
 }
 
@@ -90,7 +92,7 @@ test('all assembled ADS Python queries expand cleanly and parse as valid Python 
       'import ast, pathlib, sys',
       'd = pathlib.Path(sys.argv[1])',
       'files = sorted(d.glob("*.py"))',
-      'assert len(files) == 11, f"expected 11 files, got {len(files)}"',
+      'assert len(files) == 12, f"expected 12 files, got {len(files)}"',
       'for p in files:',
       '    ast.parse(p.read_text(encoding="utf-8"), filename=str(p))',
     ].join('\n')
