@@ -66,8 +66,8 @@ This plan follows [UDD & multi-host Git workflow](udd-workflow.md): keep `main` 
 
 | Step | Branch / PR | Offline-Ready? | Status |
 |---|---|---|---|
-| 1 | `refactor/split-queries-python-and-ci-ruff` | Yes | In progress |
-| 2 | `feat/doctor-cli` | Offline core yes; `--live` needs ADS 2027 | Planned |
+| 1 | `refactor/split-queries-python-and-ci-ruff` | Yes | Done (PR #20) |
+| 2 | `feat/doctor-cli` | Offline core yes; `--live` needs ADS 2027 | In progress |
 | 3 | `feat/compare-runs-receipts` | Yes (unit tests) | Planned |
 | 4 | `refactor/split-dsh-index` | Yes | Planned |
 | 5 | `feat/honest-rollback` | Needs live ADS 2027 GUI | Planned |
