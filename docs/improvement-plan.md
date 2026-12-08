@@ -1,6 +1,6 @@
 # Improvement Plan (Post-v0.6.0 UDD)
 
-Status: **Active backlog (2026-12-08)** — grounded in `v0.6.0` (`M0–M7D` complete), `AGENTS.md` non-negotiable boundaries, and open-source EDA/MCP ecosystem benchmarks.
+Status: **Steps 1–7 complete in `v0.7.0` (2026-12-08, PR #20–#29)** — grounded in `v0.6.0` (`M0–M7D`), `AGENTS.md` non-negotiable boundaries, and open-source EDA/MCP ecosystem benchmarks. Remaining items are P3 UDD-gated exploratory work.
 
 This plan follows [UDD & multi-host Git workflow](udd-workflow.md): keep `main` runnable for daily ADS 2027 work on both Linux and Windows servers, preserve the zero-dependency Node.js core and small model-visible tool surface, and land improvements as small, verified, single-topic PRs.
 
@@ -86,4 +86,4 @@ This plan follows [UDD & multi-host Git workflow](udd-workflow.md): keep `main` 
 | 4 | `feat/ads-api-introspection` | Offline mock yes; live ADS 2027 verify | Done (PR #26) |
 | 5 | `refactor/split-dsh-index` | Yes | Done (PR #27) |
 | 6 | `feat/rf-dds-em-helpers` | Needs live ADS 2027 GUI | Done (PR #28) |
-| 7 | `feat/honest-rollback` | Needs live ADS 2027 GUI | Done |
+| 7 | `feat/honest-rollback` | Needs live ADS 2027 GUI | Done (PR #29) |
