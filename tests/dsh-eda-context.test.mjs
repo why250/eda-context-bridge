@@ -450,3 +450,37 @@ test('resolveProjectBindingConfig discovers single ADS server from .mcp.json and
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('split dsh-eda-context modules preserve EDA_CONTEXT_POLICY re-export and exact tool registration surface', async () => {
+  const idxMod = await import('../src/dsh-eda-context/index.mjs')
+  const policyMod = await import('../src/dsh-eda-context/policy.mjs')
+  const readMod = await import('../src/dsh-eda-context/tools-read.mjs')
+  const actionMod = await import('../src/dsh-eda-context/tools-action.mjs')
+
+  assert.equal(idxMod.EDA_CONTEXT_POLICY, policyMod.EDA_CONTEXT_POLICY)
+  assert.equal(typeof readMod.buildReadTools, 'function')
+  assert.equal(typeof actionMod.buildActionTools, 'function')
+
+  const controller = idxMod.createEdaContextController(
+    { on: () => () => {}, tools: { guard: () => () => {} } },
+    { persistSessionToggles: false, persistRunReceipts: false }
+  )
+  const toolNames = controller.buildTools().map((t) => t.name)
+  assert.deepEqual(toolNames, [
+    'ads_context_status',
+    'ads_read_schematic',
+    'ads_read_layout',
+    'ads_list_dds',
+    'ads_read_dds',
+    'ads_read_dataset',
+    'ads_compare_runs',
+    'ads_inspect_api',
+    'ads_propose_schematic_edits',
+    'ads_propose_save_design',
+    'ads_apply_approved_edits',
+    'ads_propose_simulation_run',
+    'ads_run_approved_simulation',
+    'ads_get_simulation_status',
+  ])
+  await controller.dispose()
+})
