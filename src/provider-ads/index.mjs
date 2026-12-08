@@ -19,6 +19,10 @@ export {
   buildInspectSimulationRunPlanQuery,
   buildRunApprovedSimulationQuery,
   buildGetSimulationStatusQuery,
+  ALLOWED_API_MODULE_RE,
+  ALLOWED_API_SYMBOL_RE,
+  validateInspectApiTarget,
+  buildInspectApiQuery,
 } from './queries.mjs'
 export {
   McpTransportError,

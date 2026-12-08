@@ -24,6 +24,8 @@ import {
   buildBoundedLayoutReadQuery,
   buildBoundedSchematicReadQuery,
   buildGetSimulationStatusQuery,
+  buildInspectApiQuery,
+  validateInspectApiTarget,
   buildInspectSchematicEditPlanQuery,
   buildInspectSimulationRunPlanQuery,
   buildL0FocusPythonQuery,
@@ -1142,6 +1144,79 @@ export class AdsContextProvider {
           : err instanceof CallerAbortedError
             ? 'sim_status_aborted'
             : 'sim_status_transport_error',
+        error: String(err?.message ?? err),
+      }
+    }
+  }
+
+  /**
+   * Perform strictly read-only live Python API signature/doc introspection
+   * against allowlisted `keysight.ads.*` modules in the bound ADS session.
+   */
+  async inspectApi({
+    module: moduleName,
+    symbol = null,
+    filter = null,
+    includeSignatures = true,
+    maxMembers = 50,
+    maxDocChars = 1200,
+    signal,
+    timeoutMs,
+  }) {
+    const checked = validateInspectApiTarget({ module: moduleName, symbol })
+    if (!checked.ok) {
+      return {
+        ok: false,
+        readonly: true,
+        reason_code: checked.reason_code,
+        error: checked.error,
+      }
+    }
+    try {
+      return await this.#enqueue(
+        async (opSignal) => {
+          const attached = await this.#ensureGuiSessionAttached(opSignal)
+          if (!attached.ok) {
+            return {
+              ok: false,
+              readonly: true,
+              status: attached.status,
+              reason_code: attached.reasonCode,
+            }
+          }
+          const code = buildInspectApiQuery({
+            module: checked.module,
+            symbol: checked.symbol,
+            filter,
+            includeSignatures,
+            maxMembers,
+            maxDocChars,
+          })
+          const rawExec = await this.#mcpCaller.callTool('execute_python', { code }, { signal: opSignal })
+          const execData = parseMcpToolPayload(rawExec)
+          if (execData?.success !== true) {
+            return {
+              ok: false,
+              readonly: true,
+              status: 'unavailable',
+              reason_code: 'api_introspection_failed',
+              error: String(execData?.error ?? execData?.stderr ?? ''),
+            }
+          }
+          return extractPrefixedJson(execData.stdout)
+        },
+        { timeoutMs: timeoutMs ?? this.#timeoutMs, signal }
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        readonly: true,
+        status: err instanceof TimeoutError ? 'timeout' : 'unavailable',
+        reason_code: err instanceof TimeoutError
+          ? 'api_introspection_timeout'
+          : err instanceof CallerAbortedError
+            ? 'api_introspection_aborted'
+            : 'api_introspection_transport_error',
         error: String(err?.message ?? err),
       }
     }

@@ -42,7 +42,7 @@ export const name = 'dsh-eda-context'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
 export const EDA_CONTEXT_POLICY =
-  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_schematic (omit library/cell for the active schematic, or pass library/cell for a child/sibling cell), ads_read_layout (omit library/cell for the active layout, with optional bbox, layer_filter, or net_filter), or ads_read_dds (omit dds_name for the active DDS, or pass dds_name for another .dds file); never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To discover or list available .ds simulation datasets (in data/) and .dds files in the bound workspace, call ads_list_dds first. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples; when comparing before/after results, use identical metric_variable, condition_json, representation, reference_mode, cutoff_drop_db, and interp parameters and state each dataset\'s provenance_association. Reading another cell, DDS, or dataset in the bound workspace on demand does not change the active document or index the whole workspace. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and immediately call ads_apply_approved_edits with that plan_id (do NOT ask separately via ask_user_question first, because DSH presents the native interactive approval prompt on ads_apply_approved_edits); never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and immediately call ads_run_approved_simulation with that plan_id so DSH holds execution for separate native approval; if proposing edits or simulations returns active_document_is_dds, inform the engineer to focus the schematic window in ADS for the next turn. Poll long runs or reconcile unknown launch/edit outcomes with ads_get_simulation_status / ads_read_schematic instead of retrying blindly. Prefer the bounded ads_* tools for standard operations; only invoke execute_python (when enabled in the active permission mode) for specialized ADS queries not covered by the built-in tools, and never call connect_session, disconnect_session, or start_local_session.'
+  'EDA Context Bridge rules: the user\'s current ADS active document (schematic, layout, or DDS data display) is captured automatically at the start of each user turn in runtime context — when status is "connected", resolve "this circuit", "this layout", or "this plot/result/DDS" to active_design or active_dds without asking the user for library/cell/view names, filenames, or object selection. Match your inspection tool to the captured document: call ads_read_schematic (omit library/cell for the active schematic, or pass library/cell for a child/sibling cell), ads_read_layout (omit library/cell for the active layout, with optional bbox, layer_filter, or net_filter), or ads_read_dds (omit dds_name for the active DDS, or pass dds_name for another .dds file); never infer topology, physical structure, or waveform/measurement values from a name alone, state whether provenance is live_editor/saved_or_open_db or live_dds/saved_dds, and never claim DRC, LVS, or EM correctness from layout database reads without dedicated verification evidence. To discover or list available .ds simulation datasets (in data/) and .dds files in the bound workspace, call ads_list_dds first. Name-derived active_dds.source_design matches are candidates only: always distinguish source_verified vs source_candidate vs source_unknown and freshness_matched vs stale vs unknown from provenance_association, and never treat historical or manual datasets as verified to reflect unsimulated edits. For 1-D AC or S-parameter frequency metrics (peak, minimum, -3 dB crossing, reference gain, or specific frequency lookups), call ads_read_dataset with metric_variable (and condition_json if multi-sweep) rather than estimating from downsampled samples; when comparing before/after results, use identical metric_variable, condition_json, representation, reference_mode, cutoff_drop_db, and interp parameters and state each dataset\'s provenance_association. Reading another cell, DDS, or dataset in the bound workspace on demand does not change the active document or index the whole workspace. For any requested schematic modification, first inspect the schematic, then call ads_propose_schematic_edits (default include_save=false) to preview exact before/after values and mint a single-use plan_id, and immediately call ads_apply_approved_edits with that plan_id (do NOT ask separately via ask_user_question first, because DSH presents the native interactive approval prompt on ads_apply_approved_edits); never save unless explicitly requested and approved via ads_propose_save_design. For any requested simulation run on the active schematic testbench, first inspect/verify the schematic as needed, call ads_propose_simulation_run to preview controllers, unique output dataset, resource timeout, save_required=false, and netlist/fingerprint hash, and immediately call ads_run_approved_simulation with that plan_id so DSH holds execution for separate native approval; if proposing edits or simulations returns active_document_is_dds, inform the engineer to focus the schematic window in ADS for the next turn. Poll long runs or reconcile unknown launch/edit outcomes with ads_get_simulation_status / ads_read_schematic instead of retrying blindly. Prefer the bounded ads_* tools for standard operations; use ads_inspect_api to verify live keysight.ads.* Python signatures and docstrings instead of guessing API names; only invoke execute_python (when enabled in the active permission mode) for specialized ADS queries not covered by the built-in tools, and never call connect_session, disconnect_session, or start_local_session.'
 
 const DEFAULT_SESSION_KEY = '__default__'
 
@@ -1659,6 +1659,59 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       },
     })
 
+    const inspectApiTool = defineReadTool({
+      name: 'ads_inspect_api',
+      description:
+        'Strictly read-only live ADS 2027 Python API introspection (inspect.signature, dir, and bounded inspect.getdoc) restricted to allowlisted public keysight.ads.* modules. Use this to verify exact live SDK module/class/function signatures instead of guessing ADS Python APIs.',
+      parameters: {
+        module: {
+          type: 'string',
+          required: true,
+          description: 'Allowlisted public ADS module path starting with "keysight.ads" (e.g. "keysight.ads.de", "keysight.ads.dds").',
+        },
+        symbol: {
+          type: 'string',
+          description: 'Optional dotted public attribute/class/method path within module (no private/dunder segments).',
+        },
+        filter: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter for public member names returned by dir().',
+        },
+        include_signatures: {
+          type: 'boolean',
+          description: 'Include inspect.signature for listed callable members (default true).',
+        },
+        max_members: {
+          type: 'integer',
+          description: 'Maximum public members to return (1..200, default 50).',
+        },
+        max_doc_chars: {
+          type: 'integer',
+          description: 'Maximum docstring characters to return (0..4000, default 1200).',
+        },
+      },
+      async execute(args, exec) {
+        const key = sessionKeyFromAgent(exec?.agent)
+        const state = getOrInitSessionState(key)
+        if (!state.enabled) {
+          return { ok: false, readonly: true, reason_code: 'context_capture_disabled' }
+        }
+        const resolved = resolveProviderForSession(key)
+        if (!resolved.ok || !resolved.provider) {
+          return { ok: false, readonly: true, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+        }
+        return resolved.provider.inspectApi({
+          module: args.module,
+          symbol: args.symbol ?? null,
+          filter: args.filter ?? null,
+          includeSignatures: args.include_signatures ?? true,
+          maxMembers: args.max_members ?? 50,
+          maxDocChars: args.max_doc_chars ?? 1200,
+          signal: exec?.signal,
+        })
+      },
+    })
+
     return [
       statusTool,
       readSchematicTool,
@@ -1667,6 +1720,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       readDdsTool,
       readDatasetTool,
       compareRunsTool,
+      inspectApiTool,
       proposeEditsTool,
       proposeSaveTool,
       applyApprovedTool,
