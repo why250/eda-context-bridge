@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 import { createSessionBinding } from '../context-core/index.mjs'
-import { StdioMcpClient, loadMcpServerConfig } from '../provider-ads/index.mjs'
+import { StdioMcpClient, loadMcpServerConfig, normalizePyReader } from '../provider-ads/index.mjs'
 
 export const DEFAULT_BINDING_REL_PATH = '.local/eda-context-binding.json'
 export const DEFAULT_SESSIONS_REL_PATH = '.local/eda-context-sessions.json'
@@ -122,6 +122,14 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
     pluginConfig.allowDangerFullAccess ?? fileCfg.allowDangerFullAccess ?? false
   )
   const planTtlMs = pluginConfig.planTtlMs ?? fileCfg.planTtlMs ?? undefined
+  let pyReader = null
+  try {
+    pyReader = normalizePyReader(
+      pluginConfig.pyReader ?? fileCfg.pyReader ?? process.env.EDACTX_PY_READER ?? null
+    )
+  } catch (err) {
+    return { ok: false, reasonCode: 'invalid_py_reader', error: err.message }
+  }
 
   return {
     ok: true,
@@ -132,6 +140,7 @@ export function resolveProjectBindingConfig(workspacePath, pluginConfig = {}) {
     allowApprovedExecutePython,
     allowDangerFullAccess,
     planTtlMs,
+    pyReader,
     binding: createSessionBinding({
       serverName,
       sessionId,

@@ -17,7 +17,7 @@ import {
   createErrorSnapshot,
   formatSnapshotForContext,
 } from '../context-core/index.mjs'
-import { AdsContextProvider } from '../provider-ads/index.mjs'
+import { AdsContextProvider, configurePyReader } from '../provider-ads/index.mjs'
 import {
   ProjectMcpClientPool,
   createDshToolsMcpCaller,
@@ -58,6 +58,11 @@ function optionalService(ctx, serviceName) {
 }
 
 export function createEdaContextController(ctx, pluginConfig = {}) {
+  if (pluginConfig.pyReader !== undefined) {
+    try {
+      configurePyReader(pluginConfig.pyReader)
+    } catch {}
+  }
   const internalCallIds = new Set()
   const planStore = new EditPlanStore({
     nowFn: pluginConfig.nowFn,
@@ -189,6 +194,7 @@ export function createEdaContextController(ctx, pluginConfig = {}) {
       planStore.invalidatePendingForSession(sessionKey, null)
       return { ok: false, reasonCode: cfg.reasonCode }
     }
+    configurePyReader(cfg.pyReader ?? null)
 
     const nextBindingKey = JSON.stringify(cfg.binding)
     if (state.bindingKey !== null && state.bindingKey !== nextBindingKey) {

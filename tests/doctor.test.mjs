@@ -49,6 +49,15 @@ const VALID_OVERLAY = [
   "        actionMode: 'approved-only'",
 ].join('\n')
 
+const OK_PY_TEMPLATES = () => ({
+  filename: 'l0_focus.py',
+  directReadable: true,
+  wrappedByEndpoint: false,
+  reader: null,
+  readerReadable: true,
+  readerError: null,
+})
+
 test('doctor offline mode passes on a healthy sanitized workspace config', async () => {
   const ws = makeTempWorkspace({
     '.gitignore': '.mcp.json\n.local/\n',
@@ -69,15 +78,20 @@ test('doctor offline mode passes on a healthy sanitized workspace config', async
   })
 
   try {
-    const report = await runDoctor({ workspacePath: ws, nodeVersion: 'v22.19.0' })
+    const report = await runDoctor({
+      workspacePath: ws,
+      nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
+    })
     assert.equal(report.ok, true)
     assert.equal(report.mode, 'offline')
     assert.equal(report.counts.fail, 0)
     assert.equal(report.counts.warn, 0)
+    assert.equal(report.checks.find((c) => c.id === 'py_templates')?.status, 'pass')
     assert.equal(report.checks.find((c) => c.id === 'live_probe')?.status, 'skip')
     const rendered = formatDoctorReport(report)
     assert.match(rendered, /\[PASS\] mcp_config/)
-    assert.match(rendered, /Summary: 5 pass, 0 warn, 0 fail, 1 skip/)
+    assert.match(rendered, /Summary: 6 pass, 0 warn, 0 fail, 1 skip/)
   } finally {
     fs.rmSync(ws, { recursive: true, force: true })
   }
@@ -86,7 +100,11 @@ test('doctor offline mode passes on a healthy sanitized workspace config', async
 test('doctor catches missing .mcp.json, unreplaced overlay placeholders, and SSH flag gaps', async () => {
   const wsMissing = makeTempWorkspace({ '.gitignore': '.mcp.json\n.local/\n' })
   try {
-    const r = await runDoctor({ workspacePath: wsMissing, nodeVersion: 'v22.19.0' })
+    const r = await runDoctor({
+      workspacePath: wsMissing,
+      nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
+    })
     assert.equal(r.ok, false)
     assert.equal(r.checks.find((c) => c.id === 'mcp_config')?.status, 'fail')
   } finally {
@@ -112,7 +130,11 @@ test('doctor catches missing .mcp.json, unreplaced overlay placeholders, and SSH
   })
 
   try {
-    const r = await runDoctor({ workspacePath: wsWarn, nodeVersion: 'v20.11.0' })
+    const r = await runDoctor({
+      workspacePath: wsWarn,
+      nodeVersion: 'v20.11.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
+    })
     assert.equal(r.ok, false)
     assert.equal(r.checks.find((c) => c.id === 'node_runtime')?.status, 'warn')
     assert.equal(r.checks.find((c) => c.id === 'git_hygiene')?.status, 'warn')
@@ -148,6 +170,7 @@ test('doctor --live verifies clean SSH banner + reachable ADS session and catche
       workspacePath: ws,
       live: true,
       nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
       runCommand: async () => ({ ok: true, stdout: `${SSH_BANNER_SENTINEL}\n`, stderr: '' }),
       createMcpClient: () => ({
         async callTool(name) {
@@ -168,6 +191,7 @@ test('doctor --live verifies clean SSH banner + reachable ADS session and catche
       workspacePath: ws,
       live: true,
       nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
       runCommand: async () => ({ ok: true, stdout: `Welcome to Server!\n${SSH_BANNER_SENTINEL}\n`, stderr: '' }),
       createMcpClient: () => ({
         async callTool() {
@@ -206,7 +230,11 @@ test('doctor CLI outputs valid JSON and parses transport/overlay helpers', () =>
     '.mcp.json': JSON.stringify({
       mcpServers: { 'ads-remote': { command: 'ssh', args: ['-T', '-o', 'BatchMode=yes', 'synth-host', 'ads-mcp'] } },
     }),
-    '.local/eda-context-binding.json': JSON.stringify({ serverName: 'ads-remote', sessionId: '4242' }),
+    '.local/eda-context-binding.json': JSON.stringify({
+      serverName: 'ads-remote',
+      sessionId: '4242',
+      pyReader: process.platform === 'win32' ? 'python' : 'python3',
+    }),
     '.local/eda-context.overlay.yml': VALID_OVERLAY,
   })
   try {
@@ -244,7 +272,11 @@ test('doctor accepts root-anchored .gitignore rules and resolves live timeout de
   })
 
   try {
-    const offlineReport = await runDoctor({ workspacePath: ws, nodeVersion: 'v22.19.0' })
+    const offlineReport = await runDoctor({
+      workspacePath: ws,
+      nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
+    })
     assert.equal(offlineReport.ok, true)
     assert.equal(offlineReport.checks.find((c) => c.id === 'git_hygiene')?.status, 'pass')
 
@@ -253,6 +285,7 @@ test('doctor accepts root-anchored .gitignore rules and resolves live timeout de
       workspacePath: ws,
       live: true,
       nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
       runCommand: async (_cmd, _args, opts) => {
         seenTimeouts.push(opts.timeoutMs)
         return { ok: true, stdout: `${SSH_BANNER_SENTINEL}\n`, stderr: '' }
@@ -272,6 +305,7 @@ test('doctor accepts root-anchored .gitignore rules and resolves live timeout de
       live: true,
       timeoutMs: 1234,
       nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
       runCommand: async (_cmd, _args, opts) => {
         seenTimeouts.push(opts.timeoutMs)
         return { ok: true, stdout: `${SSH_BANNER_SENTINEL}\n`, stderr: '' }
@@ -295,6 +329,7 @@ test('doctor accepts root-anchored .gitignore rules and resolves live timeout de
       workspacePath: ws,
       live: true,
       nodeVersion: 'v22.19.0',
+      checkPyTemplates: OK_PY_TEMPLATES,
       runCommand: async (_cmd, _args, opts) => {
         seenTimeouts.push(opts.timeoutMs)
         return { ok: true, stdout: `${SSH_BANNER_SENTINEL}\n`, stderr: '' }
@@ -311,6 +346,63 @@ test('doctor accepts root-anchored .gitignore rules and resolves live timeout de
       defaultTimeoutReport.checks.find((c) => c.id === 'ads_mcp_sessions')?.detail?.timeoutMs,
       DEFAULT_LIVE_TIMEOUT_MS
     )
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('doctor py_templates detects wrapped templates when pyReader is missing and passes when configured', async () => {
+  const ws = makeTempWorkspace({
+    '.gitignore': '/.mcp.json\n/.local/\n',
+    '.mcp.json': JSON.stringify({
+      mcpServers: {
+        'ads-remote': {
+          command: 'ssh',
+          args: ['-T', '-o', 'BatchMode=yes', 'synth-host', '/opt/ads/bin/ads-mcp'],
+        },
+      },
+    }),
+    '.local/eda-context-binding.json': JSON.stringify({
+      serverName: 'ads-remote',
+      sessionId: '4242',
+      actionMode: 'approved-only',
+    }),
+    '.local/eda-context.overlay.yml': VALID_OVERLAY,
+  })
+
+  try {
+    const wrappedFail = await runDoctor({
+      workspacePath: ws,
+      nodeVersion: 'v22.19.0',
+      checkPyTemplates: (_f, { pyReader }) => ({
+        directReadable: false,
+        wrappedByEndpoint: true,
+        reader: pyReader,
+        readerReadable: false,
+        readerError: null,
+      }),
+    })
+    assert.equal(wrappedFail.ok, false)
+    assert.equal(wrappedFail.checks.find((c) => c.id === 'py_templates')?.status, 'fail')
+
+    fs.writeFileSync(
+      path.join(ws, '.local/eda-context-binding.json'),
+      JSON.stringify({ serverName: 'ads-remote', sessionId: '4242', pyReader: 'python' }),
+      'utf8'
+    )
+    const wrappedPass = await runDoctor({
+      workspacePath: ws,
+      nodeVersion: 'v22.19.0',
+      checkPyTemplates: (_f, { pyReader }) => ({
+        directReadable: false,
+        wrappedByEndpoint: true,
+        reader: pyReader,
+        readerReadable: pyReader === 'python',
+        readerError: null,
+      }),
+    })
+    assert.equal(wrappedPass.ok, true)
+    assert.equal(wrappedPass.checks.find((c) => c.id === 'py_templates')?.status, 'pass')
   } finally {
     fs.rmSync(ws, { recursive: true, force: true })
   }
