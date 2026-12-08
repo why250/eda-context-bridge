@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 
+
+// Windows ADS Python is `python`; Linux/macOS dev machines and CI only have `python3`.
+const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
 import {
   EDACTX_JSON_PREFIX,
   buildBoundedLayoutReadQuery,
@@ -120,7 +123,7 @@ ael = SimpleNamespace(call=SimpleNamespace(db_design_is_modified=lambda d: False
 ${generatedCode}
 assert "_edactx_l1_layout" not in globals(), "Helper symbol leaked into REPL namespace!"
 `
-  const res = spawnSync('python', ['-c', harness], { encoding: 'utf8' })
+  const res = spawnSync(PYTHON, ['-c', harness], { encoding: 'utf8' })
   assert.equal(res.status, 0, `Python execution failed: ${res.stderr}`)
   return extractPrefixedJson(res.stdout)
 }
