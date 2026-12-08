@@ -5,6 +5,9 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 ## [Unreleased]
 
 ### Added
+- **Post-v0.6.0 UDD Improvement Plan (`docs/improvement-plan.md`):** Prioritized backlog separating offline-verifiable work from live ADS 2027 GUI acceptance.
+- **Python Linting in CI (`ruff.toml`, `.github/workflows/ci.yml`):** Added `ruff check probes/ads-context src/provider-ads/py` (`E4/E7/E9/F` with ADS runtime builtins `de`, `db`, `ael`) and a new AST/template expansion test (`tests/queries-python.test.mjs`).
+- **Extracted ADS Python Query Modules (`src/provider-ads/py/*.py`):** Split all 15 embedded Python helper/query blocks out of `src/provider-ads/queries.mjs` (4,379 lines -> ~340 lines) into standalone `.py` files loaded via `node:fs` with zero new npm dependencies and removed an unused `math` import in `read_dds.py`.
 - **MIT LICENSE + minimal CI (`.github/workflows/ci.yml`):** Node 22 + Python 3.12, runs `npm test` and the Python probes (`python3 -m unittest discover -s probes/ads-context -p "test_*.py" -v`, with `jsonschema` installed for the schema-parity and probe tests).
 
 ### Fixed
