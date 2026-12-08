@@ -334,9 +334,15 @@ function checkBaseDenials(exec, internalCallIds, planStore, options = {}) {
       return { kind: 'deny', reason: check.reason }
     }
     if (check.plan.planKind !== expectedKind) {
+      const kindLabels = {
+        simulation_run: 'simulation run plan',
+        dds_generate: 'DDS plot plan',
+        edit: 'edit/save plan',
+      }
+      const label = kindLabels[check.plan.planKind] ?? `${check.plan.planKind} plan`
       return {
         kind: 'deny',
-        reason: `EDA Context Bridge gate: plan "${check.plan.planId}" has kind "${check.plan.planKind}" and cannot be executed via ${exec.name}.`,
+        reason: `EDA Context Bridge gate: plan "${check.plan.planId}" is a ${label} and cannot be executed via ${exec.name}.`,
       }
     }
   }
