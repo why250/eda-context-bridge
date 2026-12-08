@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import {
+  DEFAULT_LIVE_TIMEOUT_MS,
   SSH_BANNER_SENTINEL,
   formatDoctorReport,
   inspectSshTransport,
@@ -217,6 +218,99 @@ test('doctor CLI outputs valid JSON and parses transport/overlay helpers', () =>
     const parsed = JSON.parse(out)
     assert.equal(parsed.ok, true)
     assert.equal(parsed.mode, 'offline')
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('doctor accepts root-anchored .gitignore rules and resolves live timeout defaults', async () => {
+  const ws = makeTempWorkspace({
+    '.gitignore': '/.mcp.json\n/.local/\n',
+    '.mcp.json': JSON.stringify({
+      mcpServers: {
+        'ads-remote': {
+          command: 'ssh',
+          args: ['-T', '-o', 'BatchMode=yes', 'synth-host', '/opt/ads/bin/ads-mcp'],
+        },
+      },
+    }),
+    '.local/eda-context-binding.json': JSON.stringify({
+      serverName: 'ads-remote',
+      sessionId: '4242',
+      timeoutMs: 60000,
+      actionMode: 'approved-only',
+    }),
+    '.local/eda-context.overlay.yml': VALID_OVERLAY,
+  })
+
+  try {
+    const offlineReport = await runDoctor({ workspacePath: ws, nodeVersion: 'v22.19.0' })
+    assert.equal(offlineReport.ok, true)
+    assert.equal(offlineReport.checks.find((c) => c.id === 'git_hygiene')?.status, 'pass')
+
+    const seenTimeouts = []
+    const bindingTimeoutReport = await runDoctor({
+      workspacePath: ws,
+      live: true,
+      nodeVersion: 'v22.19.0',
+      runCommand: async (_cmd, _args, opts) => {
+        seenTimeouts.push(opts.timeoutMs)
+        return { ok: true, stdout: `${SSH_BANNER_SENTINEL}\n`, stderr: '' }
+      },
+      createMcpClient: () => ({
+        async callTool() {
+          throw new Error('synthetic failure')
+        },
+        async close() {},
+      }),
+    })
+    assert.equal(seenTimeouts[0], 60000)
+    assert.equal(bindingTimeoutReport.checks.find((c) => c.id === 'ads_mcp_sessions')?.detail?.timeoutMs, 60000)
+
+    const explicitTimeoutReport = await runDoctor({
+      workspacePath: ws,
+      live: true,
+      timeoutMs: 1234,
+      nodeVersion: 'v22.19.0',
+      runCommand: async (_cmd, _args, opts) => {
+        seenTimeouts.push(opts.timeoutMs)
+        return { ok: true, stdout: `${SSH_BANNER_SENTINEL}\n`, stderr: '' }
+      },
+      createMcpClient: () => ({
+        async callTool() {
+          throw new Error('synthetic failure')
+        },
+        async close() {},
+      }),
+    })
+    assert.equal(seenTimeouts[1], 1234)
+    assert.equal(explicitTimeoutReport.checks.find((c) => c.id === 'ads_mcp_sessions')?.detail?.timeoutMs, 1234)
+
+    fs.writeFileSync(
+      path.join(ws, '.local/eda-context-binding.json'),
+      JSON.stringify({ serverName: 'ads-remote', sessionId: '4242', actionMode: 'approved-only' }),
+      'utf8'
+    )
+    const defaultTimeoutReport = await runDoctor({
+      workspacePath: ws,
+      live: true,
+      nodeVersion: 'v22.19.0',
+      runCommand: async (_cmd, _args, opts) => {
+        seenTimeouts.push(opts.timeoutMs)
+        return { ok: true, stdout: `${SSH_BANNER_SENTINEL}\n`, stderr: '' }
+      },
+      createMcpClient: () => ({
+        async callTool() {
+          throw new Error('synthetic failure')
+        },
+        async close() {},
+      }),
+    })
+    assert.equal(seenTimeouts[2], DEFAULT_LIVE_TIMEOUT_MS)
+    assert.equal(
+      defaultTimeoutReport.checks.find((c) => c.id === 'ads_mcp_sessions')?.detail?.timeoutMs,
+      DEFAULT_LIVE_TIMEOUT_MS
+    )
   } finally {
     fs.rmSync(ws, { recursive: true, force: true })
   }
