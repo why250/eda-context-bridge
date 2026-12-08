@@ -17,3 +17,4 @@ export {
   formatSnapshotForContext,
 } from './snapshot.mjs'
 export { createSessionBinding, resolveTargetSession } from './binding.mjs'
+export { sanitizeLosslessJson } from './lossless-json.mjs'

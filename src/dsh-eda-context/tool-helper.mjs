@@ -3,6 +3,10 @@
 // DSH 0.2.1-rc.5 / 0.2.3-alpha.3). Works when loaded by absolute path via
 // `--patch` without requiring external package resolution.
 
+import { sanitizeLosslessJson } from '../context-core/index.mjs'
+
+export { sanitizeLosslessJson }
+
 const SCALAR_TYPES = new Set(['string', 'number', 'integer', 'boolean'])
 
 export function compileToolParameters(spec = {}) {
@@ -75,7 +79,8 @@ export function defineReadTool({ name, description, parameters = {}, execute }) 
       if (errors.length > 0) {
         throw new Error(`Invalid arguments for ${name}: ${errors.join('; ')}`)
       }
-      return execute(args ?? {}, exec)
+      const result = await execute(args ?? {}, exec)
+      return sanitizeLosslessJson(result)
     },
   }
 }

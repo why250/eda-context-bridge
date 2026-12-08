@@ -11,6 +11,7 @@
 //   ADS Python REPL namespace clean.
 
 import fs from 'node:fs'
+import { sanitizeLosslessJson } from '../context-core/index.mjs'
 
 export const EDACTX_JSON_PREFIX = 'EDACTX_JSON:'
 
@@ -53,7 +54,7 @@ export function extractPrefixedJson(stdout) {
     const line = lines[i].trim()
     if (line.startsWith(EDACTX_JSON_PREFIX)) {
       const raw = line.slice(EDACTX_JSON_PREFIX.length)
-      return JSON.parse(raw)
+      return sanitizeLosslessJson(JSON.parse(raw))
     }
   }
   throw new Error('Missing EDACTX_JSON payload in execute_python stdout')
