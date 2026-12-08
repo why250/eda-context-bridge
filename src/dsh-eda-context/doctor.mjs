@@ -14,6 +14,7 @@ import { StdioMcpClient, loadMcpServerConfig } from '../provider-ads/index.mjs'
 import { DEFAULT_BINDING_REL_PATH, resolveProjectBindingConfig } from './mcp-bridge.mjs'
 
 export const DEFAULT_OVERLAY_REL_PATH = '.local/eda-context.overlay.yml'
+export const DEFAULT_LIVE_TIMEOUT_MS = 45000
 export const SSH_BANNER_SENTINEL = 'EDACTX_SSH_BANNER_OK'
 
 export const ACTION_PROFILE_DISABLED_PACKAGES = [
@@ -191,7 +192,7 @@ export async function runDoctor({
   bindingFile = null,
   overlayFile = null,
   live = false,
-  timeoutMs = 8000,
+  timeoutMs = null,
   nodeVersion = process.version,
   platform = process.platform,
   runCommand = defaultExecFile,
@@ -221,8 +222,8 @@ export async function runDoctor({
   const gitignorePath = join(root, '.gitignore')
   if (existsSync(gitignorePath)) {
     const gi = readFileSync(gitignorePath, 'utf8')
-    const hasMcpIgnore = /^\s*\.mcp\.json\s*$/m.test(gi)
-    const hasLocalIgnore = /^\s*\.local\/?\s*$/m.test(gi)
+    const hasMcpIgnore = /^\s*\/?\.mcp\.json\s*$/m.test(gi)
+    const hasLocalIgnore = /^\s*\/?\.local\/?\s*$/m.test(gi)
     if (hasMcpIgnore && hasLocalIgnore) {
       addCheck('git_hygiene', 'pass', '.gitignore excludes .mcp.json and .local/')
     } else {
@@ -246,6 +247,17 @@ export async function runDoctor({
   const resolvedMcpPath = resolve(root, String(mcpConfigPath ?? '.mcp.json'))
   const resolvedBindingPath = resolve(root, String(bindingFile ?? DEFAULT_BINDING_REL_PATH))
   const resolved = resolveProjectBindingConfig(root, pluginConfigOverrides)
+
+  const explicitTimeoutMs =
+    timeoutMs !== null &&
+    timeoutMs !== undefined &&
+    Number.isFinite(Number(timeoutMs)) &&
+    Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : null
+  const effectiveTimeoutMs =
+    explicitTimeoutMs ??
+    Math.max(DEFAULT_LIVE_TIMEOUT_MS, resolved.ok ? (resolved.timeoutMs ?? 0) : 0)
 
   let serverConfig = null
   let sshInfo = null
@@ -407,7 +419,7 @@ export async function runDoctor({
       const probeRes = await runCommand(
         sshCmd,
         ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', sshInfo.hostAlias, `echo ${SSH_BANNER_SENTINEL}`],
-        { timeoutMs }
+        { timeoutMs: effectiveTimeoutMs }
       )
       const trimmedOut = probeRes.stdout.replace(/\r\n/g, '\n').trim()
       if (!probeRes.ok) {
@@ -437,7 +449,7 @@ export async function runDoctor({
     if (resolved.ok && serverConfig) {
       const client = createMcpClient(serverConfig)
       const ac = new AbortController()
-      const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs)
+      const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs)
       try {
         const res = await client.callTool('list_sessions', {}, { signal: ac.signal })
         const sessions = parseSessionsFromMcpResult(res)
@@ -465,8 +477,8 @@ export async function runDoctor({
         addCheck(
           'ads_mcp_sessions',
           'fail',
-          `Live ads-mcp list_sessions probe failed: ${err.message}`,
-          null,
+          `Live ads-mcp list_sessions probe failed (${effectiveTimeoutMs}ms timeout): ${err.message}`,
+          { timeoutMs: effectiveTimeoutMs },
           'Check remote ads-mcp binary path, SSH connectivity, and --timeout-ms.'
         )
       } finally {

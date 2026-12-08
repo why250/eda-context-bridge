@@ -13,10 +13,19 @@ async function main() {
       binding: { type: 'string' },
       overlay: { type: 'string' },
       live: { type: 'boolean', default: false },
-      'timeout-ms': { type: 'string', default: '8000' },
+      'timeout-ms': { type: 'string' },
       json: { type: 'boolean', default: false },
     },
   })
+
+  let timeoutMs
+  if (values['timeout-ms'] !== undefined) {
+    const parsed = Number(values['timeout-ms'])
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new Error(`Invalid --timeout-ms value: ${values['timeout-ms']}`)
+    }
+    timeoutMs = parsed
+  }
 
   const report = await runDoctor({
     workspacePath: values.workspace,
@@ -24,7 +33,7 @@ async function main() {
     bindingFile: values.binding ?? null,
     overlayFile: values.overlay ?? null,
     live: Boolean(values.live),
-    timeoutMs: Number(values['timeout-ms']) || 8000,
+    timeoutMs,
   })
 
   if (values.json) {
