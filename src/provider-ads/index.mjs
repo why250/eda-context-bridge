@@ -21,8 +21,11 @@ export {
   buildGetSimulationStatusQuery,
   ALLOWED_API_MODULE_RE,
   ALLOWED_API_SYMBOL_RE,
+  ALLOWED_RF_PRESETS,
   validateInspectApiTarget,
   buildInspectApiQuery,
+  buildInspectDdsPlotPlanQuery,
+  buildGenerateDdsPlotQuery,
 } from './queries.mjs'
 export {
   McpTransportError,

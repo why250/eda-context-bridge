@@ -67,6 +67,7 @@ function canonicalizeObject(obj) {
 
 export function buildMetricQuerySignature(params = {}) {
   const metricVariable = String(params.metric_variable ?? params.metricVariable ?? '').trim()
+  const rfPreset = params.rf_preset ?? params.rfPreset ?? null
   const condition = params.condition && typeof params.condition === 'object' && !Array.isArray(params.condition)
     ? canonicalizeObject(params.condition)
     : null
@@ -79,6 +80,7 @@ export function buildMetricQuerySignature(params = {}) {
 
   return JSON.stringify({
     metric_variable: metricVariable,
+    ...(rfPreset ? { rf_preset: String(rfPreset) } : {}),
     condition,
     representation,
     already_db: alreadyDb,

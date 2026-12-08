@@ -23,6 +23,19 @@ export const DEFAULT_PLAN_TTL_MS = 5 * 60 * 1000
 const MAX_RETAINED_PLANS = 200
 
 export function formatPlanSummaryLines(plan) {
+  if (plan.planKind === 'dds_generate' && plan.ddsConfig) {
+    const dc = plan.ddsConfig
+    const header = `DDS PLOT ADS PID ${plan.adsSessionId} | ${plan.workspace} | ${dc.file_name} | mode=${dc.mode} | overwrite=${dc.allow_overwrite ? 'YES' : 'NO'}`
+    const rectLine = dc.rect_traces?.length ? `  - RectPlot: ${dc.rect_traces.join(', ')}` : null
+    const smithLine = dc.smith_traces?.length ? `  - SmithChart: ${dc.smith_traces.join(', ')}` : null
+    return [
+      header,
+      `  - Source dataset: ${dc.dataset_name}.ds (sha256=${String(dc.dataset_sha256).slice(0, 12)})`,
+      `  - Target page: ${dc.page_name}`,
+      ...(rectLine ? [rectLine] : []),
+      ...(smithLine ? [smithLine] : []),
+    ]
+  }
   const d = `${plan.design.library}:${plan.design.cell}:${plan.design.view}`
   const fpShort = plan.preconditions?.fingerprint_sha256
     ? ` | fp=${String(plan.preconditions.fingerprint_sha256).slice(0, 12)}`
@@ -58,6 +71,16 @@ export function formatPlanSummaryLines(plan) {
 
 export function formatPlanApprovalPrompt(plan) {
   const lines = formatPlanSummaryLines(plan)
+  if (plan.planKind === 'dds_generate') {
+    const en = `Approve bounded ADS Data Display (.dds) plot generation (${plan.planId})?\n${lines.join('\n')}`
+    const zh =
+      `是否批准执行有界 ADS 数据显示（.dds）绘图计划（${plan.planId}）？\n` +
+      lines.join('\n')
+    return {
+      reason: en,
+      displayReason: { en, zh },
+    }
+  }
   if (plan.planKind === 'simulation_run') {
     const en = `Approve bounded ADS simulation run (${plan.planId})?\n${lines.join('\n')}`
     const zh =
@@ -125,16 +148,21 @@ export class EditPlanStore {
     adsSessionId,
     sessionIdentity = null,
     workspace,
-    design,
+    design = null,
     preconditions,
     operations = [],
     includeSave = false,
     simConfig = null,
+    ddsConfig = null,
     summary = '',
     ttlMs = this.#defaultTtlMs,
   }) {
     if (!sessionKey) throw new Error('sessionKey is required')
-    const normalizedKind = planKind === 'simulation_run' ? 'simulation_run' : 'edit'
+    const normalizedKind = planKind === 'simulation_run'
+      ? 'simulation_run'
+      : planKind === 'dds_generate'
+        ? 'dds_generate'
+        : 'edit'
     if (normalizedKind === 'edit') {
       if (!Array.isArray(operations)) throw new Error('operations must be an array')
       if (operations.length > MAX_PLAN_OPERATIONS) {
@@ -143,13 +171,23 @@ export class EditPlanStore {
       if (operations.length === 0 && !includeSave) {
         throw new Error('Plan must contain at least one parameter edit or includeSave=true')
       }
-    } else {
+      if (!preconditions?.fingerprint_sha256 || !preconditions?.workspace_path_sha256) {
+        throw new Error('Plan requires verified state fingerprint and canonical workspace path digest')
+      }
+    } else if (normalizedKind === 'simulation_run') {
       if (!simConfig?.dataset_name || !simConfig?.netlist_sha256) {
         throw new Error('Simulation plan requires resolved dataset_name and netlist_sha256')
       }
-    }
-    if (!preconditions?.fingerprint_sha256 || !preconditions?.workspace_path_sha256) {
-      throw new Error('Plan requires verified state fingerprint and canonical workspace path digest')
+      if (!preconditions?.fingerprint_sha256 || !preconditions?.workspace_path_sha256) {
+        throw new Error('Plan requires verified state fingerprint and canonical workspace path digest')
+      }
+    } else {
+      if (!ddsConfig?.file_name || !ddsConfig?.dataset_sha256) {
+        throw new Error('DDS plot plan requires resolved file_name and dataset_sha256')
+      }
+      if (!preconditions?.workspace_path_sha256) {
+        throw new Error('DDS plot plan requires canonical workspace path digest')
+      }
     }
     const unresolved = this.#unresolvedBySession.get(sessionKey)
     if (unresolved) {
@@ -212,6 +250,25 @@ export class EditPlanStore {
         })
       : null
 
+    const frozenDdsConfig = ddsConfig
+      ? Object.freeze({
+          dds_name: String(ddsConfig.dds_name),
+          file_name: String(ddsConfig.file_name),
+          dataset_name: String(ddsConfig.dataset_name),
+          dataset_sha256: String(ddsConfig.dataset_sha256),
+          mode: ddsConfig.mode === 'add_page' ? 'add_page' : 'create_new',
+          page_name: String(ddsConfig.page_name),
+          preset: ddsConfig.preset === 'custom' ? 'custom' : 'two_port_sp',
+          plot_type: String(ddsConfig.plot_type ?? 'both'),
+          title: String(ddsConfig.title ?? ''),
+          rect_traces: Object.freeze([...(ddsConfig.rect_traces ?? [])]),
+          smith_traces: Object.freeze([...(ddsConfig.smith_traces ?? [])]),
+          allow_overwrite: Boolean(ddsConfig.allow_overwrite),
+          target_exists: Boolean(ddsConfig.target_exists),
+          open_in_dds: Boolean(ddsConfig.open_in_dds),
+        })
+      : null
+
     const record = {
       planId,
       planKind: normalizedKind,
@@ -220,41 +277,44 @@ export class EditPlanStore {
       adsSessionId: String(adsSessionId),
       sessionIdentity: sessionIdentity ? Object.freeze({ ...sessionIdentity }) : null,
       workspace: String(workspace),
-      design: Object.freeze({
-        library: String(design.library),
-        cell: String(design.cell),
-        view: String(design.view),
-      }),
+      design: design
+        ? Object.freeze({
+            library: String(design.library),
+            cell: String(design.cell),
+            view: String(design.view),
+          })
+        : null,
       // Full preconditions kept internal for dispatch revalidation
       privatePreconditions: Object.freeze({
-        instance_count: Number(preconditions.instance_count),
-        net_count: Number(preconditions.net_count),
-        modified_before: Boolean(preconditions.modified_before),
-        fingerprint_sha256: String(preconditions.fingerprint_sha256),
-        fingerprint_coverage: preconditions.fingerprint_coverage
+        instance_count: preconditions?.instance_count !== undefined ? Number(preconditions.instance_count) : null,
+        net_count: preconditions?.net_count !== undefined ? Number(preconditions.net_count) : null,
+        modified_before: Boolean(preconditions?.modified_before),
+        fingerprint_sha256: preconditions?.fingerprint_sha256 ? String(preconditions.fingerprint_sha256) : null,
+        fingerprint_coverage: preconditions?.fingerprint_coverage
           ? Object.freeze({ ...preconditions.fingerprint_coverage })
           : null,
         workspace_path_sha256: String(preconditions.workspace_path_sha256),
-        process_pid: preconditions.process_pid !== undefined && preconditions.process_pid !== null
+        process_pid: preconditions?.process_pid !== undefined && preconditions?.process_pid !== null
           ? Number(preconditions.process_pid)
           : null,
-        process_host: preconditions.process_host ? String(preconditions.process_host) : null,
-        target_identities: preconditions.target_identities && typeof preconditions.target_identities === 'object'
+        process_host: preconditions?.process_host ? String(preconditions.process_host) : null,
+        target_identities: preconditions?.target_identities && typeof preconditions.target_identities === 'object'
           ? Object.freeze({ ...preconditions.target_identities })
           : Object.freeze({}),
       }),
       // Safe model/UI-visible preconditions (no raw host paths or netlists)
       preconditions: Object.freeze({
-        instance_count: Number(preconditions.instance_count),
-        net_count: Number(preconditions.net_count),
-        modified_before: Boolean(preconditions.modified_before),
-        fingerprint_sha256: String(preconditions.fingerprint_sha256),
-        fingerprint_coverage: preconditions.fingerprint_coverage ?? null,
+        instance_count: preconditions?.instance_count !== undefined ? Number(preconditions.instance_count) : null,
+        net_count: preconditions?.net_count !== undefined ? Number(preconditions.net_count) : null,
+        modified_before: Boolean(preconditions?.modified_before),
+        fingerprint_sha256: preconditions?.fingerprint_sha256 ? String(preconditions.fingerprint_sha256) : null,
+        fingerprint_coverage: preconditions?.fingerprint_coverage ?? null,
         workspace_path_verified: true,
       }),
       operations: frozenOps,
       includeSave: Boolean(includeSave),
       simConfig: frozenSimConfig,
+      ddsConfig: frozenDdsConfig,
       runId: null,
       summary: String(summary ?? '').slice(0, 240),
       createdAt: new Date(nowMs).toISOString(),
@@ -615,7 +675,7 @@ export class EditPlanStore {
       if (record.sessionKey !== sessionKey) continue
       this.#expireIfNeeded(record)
       if (record.status !== 'pending') continue
-      if (!nextActiveDesign) {
+      if (!record.design || !nextActiveDesign) {
         record.status = 'invalidated'
         record.finalizedAt = nowIso
         continue
@@ -660,6 +720,7 @@ export class EditPlanStore {
       operations: record.operations,
       includeSave: record.includeSave,
       simConfig: record.simConfig,
+      ddsConfig: record.ddsConfig,
       runId: record.runId,
       summary: record.summary,
       createdAt: record.createdAt,

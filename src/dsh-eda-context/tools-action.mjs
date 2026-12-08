@@ -640,6 +640,214 @@ export function buildActionTools({
     },
   })
 
+  const proposeDdsPlotTool = defineReadTool({
+    name: 'ads_propose_dds_plot',
+    description:
+      'Read-only preview step for creating or adding a native ADS Data Display (.dds) page with RF S-parameter dB plots and Smith charts (or custom traces) from a workspace .ds dataset. Mints a single-use plan_id without writing files.',
+    parameters: {
+      dataset_name: {
+        type: 'string',
+        required: true,
+        description: 'Source .ds dataset name in workspace data/ (e.g. "LNA_TB").',
+      },
+      dds_name: {
+        type: 'string',
+        description: 'Target .dds filename or stem (defaults to "<dataset_name>__rf.dds").',
+      },
+      mode: {
+        type: 'string',
+        enum: ['create_new', 'add_page'],
+        description: 'create_new creates a new .dds file (fails if exists unless allow_overwrite=true); add_page appends a page to an existing or live .dds.',
+      },
+      page_name: {
+        type: 'string',
+        description: 'Page name to create (default "RF_Summary").',
+      },
+      preset: {
+        type: 'string',
+        enum: ['two_port_sp', 'custom'],
+        description: 'two_port_sp generates dB(Sij) RectPlot + Sii SmithChart for available S-parameters; custom uses explicit traces.',
+      },
+      plot_type: {
+        type: 'string',
+        enum: ['rect', 'smith', 'both'],
+        description: 'Plot kind when preset="custom" (default "rect").',
+      },
+      traces: {
+        type: 'string',
+        description: 'Comma-separated trace expressions when preset="custom" (max 12).',
+      },
+      title: {
+        type: 'string',
+        description: 'Optional plot title prefix.',
+      },
+      allow_overwrite: {
+        type: 'boolean',
+        description: 'Allow overwriting an existing .dds when mode="create_new" (default false).',
+      },
+      summary: {
+        type: 'string',
+        description: 'Optional short summary of the DDS plot plan.',
+      },
+    },
+    async execute(args, exec) {
+      const key = sessionKeyFromAgent(exec?.agent)
+      const state = getOrInitSessionState(key)
+      if (!state.enabled) {
+        return { ok: false, created: false, reason_code: 'context_capture_disabled' }
+      }
+      if (getEffectiveActionMode(key) !== 'approved-only') {
+        return {
+          ok: false,
+          created: false,
+          reason_code: 'action_mode_read_only',
+          detail: state.actionEnforceabilityReason,
+        }
+      }
+      const unresolved = planStore.getUnresolvedOutcome(key)
+      if (unresolved) {
+        return {
+          ok: false,
+          created: false,
+          reason_code: 'unresolved_outcome_reconciliation_required',
+          unresolved_outcome: unresolved,
+        }
+      }
+      const snap = state.turnSnapshot
+      if (!snap || snap.status !== 'connected' || !snap.workspace) {
+        return {
+          ok: false,
+          created: false,
+          reason_code: snap?.reason_code ?? 'no_bound_workspace_snapshot',
+        }
+      }
+      const resolved = resolveProviderForSession(key)
+      if (!resolved.ok || !resolved.provider) {
+        return { ok: false, created: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+      }
+
+      const inspected = await resolved.provider.inspectDdsPlotPlan({
+        expectedWorkspace: snap.workspace,
+        datasetName: args.dataset_name,
+        ddsName: args.dds_name ?? null,
+        mode: args.mode ?? 'create_new',
+        pageName: args.page_name ?? 'RF_Summary',
+        preset: args.preset ?? 'two_port_sp',
+        plotType: args.plot_type ?? null,
+        traces: args.traces ?? null,
+        title: args.title ?? null,
+        allowOverwrite: Boolean(args.allow_overwrite),
+        signal: exec?.signal,
+      })
+      if (!inspected.ok) {
+        return { created: false, ...inspected }
+      }
+
+      try {
+        const plan = planStore.mintPlan({
+          planKind: 'dds_generate',
+          sessionKey: key,
+          bindingKey: resolved.bindingKey,
+          adsSessionId: inspected.session_id,
+          sessionIdentity: inspected.session_identity ?? null,
+          workspace: inspected.workspace,
+          design: snap.active_design ?? null,
+          preconditions: inspected.preconditions,
+          ddsConfig: inspected.dds_config,
+          summary: args.summary ?? 'Generate native ADS Data Display page',
+        })
+        return {
+          ok: true,
+          created: false,
+          status: 'awaiting_approval',
+          plan,
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          created: false,
+          reason_code: err?.code ?? 'plan_mint_failed',
+          error: String(err?.message ?? err),
+        }
+      }
+    },
+  })
+
+  const applyApprovedDdsTool = defineReadTool({
+    name: 'ads_apply_approved_dds',
+    description:
+      'Execute a single-use DDS plot generation plan_id (from ads_propose_dds_plot) AFTER native DSH user approval. Revalidates workspace/PID/dataset SHA-256 and overwrite policy, generates the native .dds plots/pages, saves, and reads back created plots.',
+    parameters: {
+      plan_id: {
+        type: 'string',
+        required: true,
+        description: 'Single-use planId returned by ads_propose_dds_plot.',
+      },
+    },
+    async execute(args, exec) {
+      const key = sessionKeyFromAgent(exec?.agent)
+      const state = getOrInitSessionState(key)
+      if (!state.enabled) {
+        return { ok: false, outcome: 'failed_no_change', created: false, reason_code: 'context_capture_disabled' }
+      }
+      if (getEffectiveActionMode(key) !== 'approved-only') {
+        return {
+          ok: false,
+          outcome: 'failed_no_change',
+          created: false,
+          reason_code: 'action_mode_read_only',
+          detail: state.actionEnforceabilityReason,
+        }
+      }
+      const resolved = resolveProviderForSession(key)
+      const currentBindingKey = resolved.ok ? (resolved.bindingKey ?? null) : null
+      const consumed = planStore.consumeForExecution(args.plan_id, key, currentBindingKey)
+      if (!consumed.ok) {
+        return { ok: false, outcome: 'invalidated', created: false, reason_code: consumed.code, error: consumed.reason }
+      }
+      const plan = consumed.plan
+      if (plan.planKind !== 'dds_generate' || !plan.ddsConfig) {
+        planStore.finalizeExecution(plan.planId, 'invalidated', { reason_code: 'not_a_dds_plan' })
+        return { ok: false, outcome: 'invalidated', created: false, reason_code: 'not_a_dds_plan' }
+      }
+      if (!resolved.ok || !resolved.provider) {
+        planStore.finalizeExecution(plan.planId, 'failed_no_change', { reason_code: resolved.reasonCode ?? 'provider_unavailable' })
+        return { ok: false, outcome: 'failed_no_change', created: false, reason_code: resolved.reasonCode ?? 'provider_unavailable' }
+      }
+
+      let outcome
+      try {
+        outcome = await resolved.provider.applyApprovedDdsPlotPlan({
+          expectedSessionId: plan.adsSessionId,
+          expectedWorkspace: plan.workspace,
+          preconditions: plan.privatePreconditions,
+          ddsConfig: plan.ddsConfig,
+          signal: exec?.signal,
+        })
+      } catch (err) {
+        outcome = {
+          ok: false,
+          outcome: 'unknown',
+          created: null,
+          reason_code: 'dds_generate_unexpected_error',
+          error: String(err?.message ?? err),
+        }
+      }
+
+      let finalStatus = 'failed_no_change'
+      if (outcome.ok) finalStatus = 'applied'
+      else if (outcome.outcome === 'unknown' || outcome.created === null) finalStatus = 'unknown'
+      else if (outcome.outcome === 'invalidated') finalStatus = 'invalidated'
+      planStore.finalizeExecution(plan.planId, finalStatus, outcome)
+
+      return {
+        plan_id: plan.planId,
+        outcome: outcome.outcome ?? finalStatus,
+        ...outcome,
+      }
+    },
+  })
+
   return [
     proposeEditsTool,
     proposeSaveTool,
@@ -647,5 +855,7 @@ export function buildActionTools({
     proposeSimulationTool,
     runApprovedSimulationTool,
     getSimulationStatusTool,
+    proposeDdsPlotTool,
+    applyApprovedDdsTool,
   ]
 }

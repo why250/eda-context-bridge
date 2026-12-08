@@ -203,16 +203,30 @@ def _edactx_extract_dds_file(f, cfg_dict):
                         if tt is not None:
                             t_entry["trace_type"] = str(tt)
                     if hasattr(t, "markers"):
-                        t_entry["markers"] = [
-                            {
-                                "name": str(getattr(m, "name", "")),
-                                "indep_value": str(getattr(m, "indep_value", "")).strip(),
-                                "dep_value": str(getattr(m, "dep_value", "")).strip(),
-                                "marker_type": str(getattr(m, "marker_type", "")),
-                            }
-                            for m in list(getattr(t, "markers", []))[:16]
-                        ]
-                    t_entry["data"] = _summarize_var(getattr(t, "variable", None), include_data, max_pts)
+                        markers_out = []
+                        try:
+                            raw_markers = list(getattr(t, "markers", []))[:16]
+                        except Exception:
+                            raw_markers = []
+                        for m in raw_markers:
+                            try:
+                                markers_out.append({
+                                    "name": str(getattr(m, "name", "")),
+                                    "indep_value": str(getattr(m, "indep_value", "")).strip(),
+                                    "dep_value": str(getattr(m, "dep_value", "")).strip(),
+                                    "marker_type": str(getattr(m, "marker_type", "")),
+                                })
+                            except Exception as exc:
+                                markers_out.append({
+                                    "name": str(getattr(m, "name", "")) if hasattr(m, "name") else "",
+                                    "eval_error": str(exc)[:200],
+                                })
+                        t_entry["markers"] = markers_out
+                    try:
+                        t_var = getattr(t, "variable", None)
+                        t_entry["data"] = _summarize_var(t_var, include_data, max_pts)
+                    except Exception as exc:
+                        t_entry["data"] = {"kind": "eval_error", "error": str(exc)[:300]}
                     traces_out.append(t_entry)
 
                 if flt_lower and not traces_out:
@@ -246,11 +260,16 @@ def _edactx_extract_dds_file(f, cfg_dict):
                 expr = str(getattr(o, "expression", "") or "")
                 if flt_lower and flt_lower not in expr.lower():
                     continue
+                try:
+                    eq_var = getattr(o, "variable", None)
+                    eq_data = _summarize_var(eq_var, include_data, max_pts)
+                except Exception as exc:
+                    eq_data = {"kind": "eval_error", "error": str(exc)[:300]}
                 items_out.append({
                     "kind": cname,
                     "expression": expr,
                     "is_visible": bool(getattr(o, "is_visible", True)) if hasattr(o, "is_visible") else None,
-                    "data": _summarize_var(getattr(o, "variable", None), include_data, max_pts),
+                    "data": eq_data,
                 })
 
             elif cname == "Text":
