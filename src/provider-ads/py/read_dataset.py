@@ -16,7 +16,9 @@ def _edactx_l1_dataset():
     def _safe_float(x):
         try:
             fx = float(x)
-            return None if (math.isnan(fx) or math.isinf(fx)) else fx
+            if math.isnan(fx) or math.isinf(fx):
+                return None
+            return 0.0 if fx == 0.0 else fx
         except Exception:
             return None
 
@@ -162,6 +164,7 @@ def _edactx_l1_dataset():
                 if math.isinf(ff):
                     inf_count += 1
                     continue
+                ff = 0.0 if ff == 0.0 else ff
             except Exception:
                 nan_count += 1
                 continue
@@ -176,6 +179,8 @@ def _edactx_l1_dataset():
                     if math.isinf(ry) or math.isinf(iy):
                         inf_count += 1
                         continue
+                    ry = 0.0 if ry == 0.0 else ry
+                    iy = 0.0 if iy == 0.0 else iy
                     valid_pts.append((ff, complex(ry, iy), True))
                 except Exception:
                     nan_count += 1
@@ -189,6 +194,7 @@ def _edactx_l1_dataset():
                     if math.isinf(fy):
                         inf_count += 1
                         continue
+                    fy = 0.0 if fy == 0.0 else fy
                     valid_pts.append((ff, fy, False))
                 except Exception:
                     nan_count += 1
@@ -258,7 +264,8 @@ def _edactx_l1_dataset():
         def _val_to_db(raw_v, is_c):
             nonlocal non_pos_count
             if is_already_db:
-                return float(raw_v), float(raw_v)
+                rv = 0.0 if float(raw_v) == 0.0 else float(raw_v)
+                return rv, rv
             if is_c:
                 mag = abs(raw_v)
                 if mag <= 0.0:
@@ -314,6 +321,7 @@ def _edactx_l1_dataset():
             }
 
         def _lookup_freq(f_req):
+            f_req = 0.0 if float(f_req) == 0.0 else float(f_req)
             f_min = valid_pts[0][0]
             f_max = valid_pts[-1][0]
             if f_req < f_min - 1e-18 or f_req > f_max + 1e-18:
@@ -374,7 +382,8 @@ def _edactx_l1_dataset():
                     ref_info = {"mode": "low_freq", "freq_hz": valid_pts[0][0], "value_db": _safe_float(db_series[0]), "exact_sample": True}
 
             if ref_info and ref_info.get("value_db") is not None:
-                drop_db = float(cfg["cutoff_drop_db"])
+                drop_raw = float(cfg["cutoff_drop_db"])
+                drop_db = 0.0 if drop_raw == 0.0 else drop_raw
                 target_db = ref_info["value_db"] - drop_db
                 crossings = []
                 for i in range(len(valid_pts)):

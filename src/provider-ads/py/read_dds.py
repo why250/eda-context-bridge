@@ -40,7 +40,9 @@ def _edactx_extract_dds_file(f, cfg_dict):
     def _safe_float(x):
         try:
             fx = float(x)
-            return None if (math.isnan(fx) or math.isinf(fx)) else fx
+            if math.isnan(fx) or math.isinf(fx):
+                return None
+            return 0.0 if fx == 0.0 else fx
         except Exception:
             return None
 
