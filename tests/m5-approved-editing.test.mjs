@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 
+
+// Windows ADS Python is `python`; Linux/macOS dev machines and CI only have `python3`.
+const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
 import {
   EDACTX_JSON_PREFIX,
   buildApplyApprovedSchematicPlanQuery,
@@ -172,7 +175,7 @@ print("FINAL_STATE:" + _j.dumps({
     "r1_cb": r1.callbacks_called,
 }))
 `
-  const run = spawnSync('python', ['-c', py], { encoding: 'utf8' })
+  const run = spawnSync(PYTHON, ['-c', py], { encoding: 'utf8' })
   assert.equal(run.status, 0, `Python M5 test failed: ${run.stderr}`)
   const payload = extractPrefixedJson(run.stdout)
   const finalLine = run.stdout.split(/\r?\n/).find((l) => l.startsWith('FINAL_STATE:'))

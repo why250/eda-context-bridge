@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+
+// Windows ADS Python is `python`; Linux/macOS dev machines and CI only have `python3`.
+const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
 import {
   EDACTX_JSON_PREFIX,
   buildBoundedDatasetReadQuery,
@@ -343,7 +346,7 @@ ael = SimpleNamespace(call=SimpleNamespace(db_design_is_modified=lambda d: bool(
 
 ${generatedCode}
 `
-    const res = spawnSync('python', ['-'], { input: pyHarness, encoding: 'utf8' })
+    const res = spawnSync(PYTHON, ['-'], { input: pyHarness, encoding: 'utf8' })
     assert.equal(res.status, 0, `Python failed: ${res.stderr}`)
     return { payload: extractPrefixedJson(res.stdout), wsDir }
   } catch (err) {
@@ -437,8 +440,7 @@ from pathlib import Path
     _emit(payload_out)`)
 
     // Run once without receipt just to compute deterministic SHA-256 over mock design & wsPersist path
-    const helperRes = spawnSync(
-      'python',
+    const helperRes = spawnSync(PYTHON,
       ['-'],
       {
         input: `
@@ -481,7 +483,7 @@ open_writable = ["Synth_lib"]
     assert.equal(loadedReceipt.receipt_id, receipt.receipt_id)
 
     // Note on Node statSync mtimeNs vs Python stat().st_mtime_ns: grab exact Python stat mtime_ns
-    const statPy = spawnSync('python', ['-c', `import os; st=os.stat(${JSON.stringify(dsPath)}); print(str(st.st_mtime_ns))`], { encoding: 'utf8' })
+    const statPy = spawnSync(PYTHON, ['-c', `import os; st=os.stat(${JSON.stringify(dsPath)}); print(str(st.st_mtime_ns))`], { encoding: 'utf8' })
     const exactMtimeNs = statPy.stdout.trim()
     const exactReceipt = { ...loadedReceipt, dataset_identity: { ...loadedReceipt.dataset_identity, mtime_ns: exactMtimeNs } }
 
@@ -607,7 +609,7 @@ ael = SimpleNamespace(call=SimpleNamespace(db_design_is_modified=lambda d: False
 }
 
 function runPythonWithExistingWs(wsDir, code, openMap, diskMap) {
-  const res = spawnSync('python', ['-'], {
+  const res = spawnSync(PYTHON, ['-'], {
     input: `
 import json, math, os, socket, sys, types
 from pathlib import Path

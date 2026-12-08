@@ -6,6 +6,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 
+
 import {
   EDACTX_JSON_PREFIX,
   buildBoundedDatasetReadQuery,
@@ -18,6 +19,9 @@ import { apply as applyPlugin } from '../src/dsh-eda-context/index.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
+
+// Windows ADS Python is `python`; Linux/macOS dev machines and CI only have `python3`.
+const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
 
 function runGeneratedDdsPython(generatedCode, { focusMode = 'dds', tempWs = false } = {}) {
   const harness = `
@@ -270,9 +274,18 @@ import atexit
 if ws_ctx:
     atexit.register(ws_ctx.cleanup)
 
+# The harness mocks DDS via de.app.dds.exec_python, but there is no real
+# hpeesofdds sibling process in this test, so the Linux /proc sibling check
+# in _has_sibling_dds() would correctly return False and DDS would never be
+# probed. Simulate a host without /proc (as on Windows, where that check
+# returns True): os.path.exists is only used for that check in queries.mjs.
+import os as _os_m6
+_orig_exists_m6 = _os_m6.path.exists
+_os_m6.path.exists = lambda p: False if p == "/proc" else _orig_exists_m6(p)
+
 ${generatedCode}
 `
-  const res = spawnSync('python', ['-'], { input: harness, encoding: 'utf8' })
+  const res = spawnSync(PYTHON, ['-'], { input: harness, encoding: 'utf8' })
   assert.equal(res.status, 0, `Python execution failed: ${res.stderr || res.error?.message}`)
   return extractPrefixedJson(res.stdout)
 }

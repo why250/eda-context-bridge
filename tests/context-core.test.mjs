@@ -5,6 +5,9 @@ import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+
+// Windows ADS Python is `python`; Linux/macOS dev machines and CI only have `python3`.
+const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
 import {
   TARGET_MAX_TOKENS,
   createConnectedDdsSnapshot,
@@ -160,8 +163,7 @@ validator = Draft202012Validator(schema, format_checker=FormatChecker())
 vectors = json.loads(sys.stdin.read())
 print(json.dumps([validator.is_valid(v) for v in vectors]))
 `
-  const pyRun = spawnSync(
-    'python',
+  const pyRun = spawnSync(PYTHON,
     ['-c', pyScript, resolve(REPO_ROOT, 'schemas', 'focus-context.schema.json')],
     { input: JSON.stringify(vectors), encoding: 'utf8' }
   )

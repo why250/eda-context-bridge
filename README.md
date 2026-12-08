@@ -33,7 +33,7 @@ See [Product Vision](docs/product-vision.md), [Approved Editing Contract](docs/a
    npm test
    python -m unittest discover -s probes/ads-context -p "test_*.py" -v
    ```
-   *(Zero third-party `npm install` runtime dependencies are required by the plugin itself.)*
+   *(Zero third-party `npm install` runtime dependencies are required by the plugin itself. On Linux/macOS use `python3` in place of `python`; `npm test` picks the right one automatically.)*
 
 2. **Start ADS 2027 GUI on the remote EDA host** in an X11 desktop/VNC session and open your disposable/test workspace + schematic or `.dds` window. Confirm its PID (`list_sessions` scans `~/hpeesof/de/sessions`).
 

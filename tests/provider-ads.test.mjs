@@ -458,9 +458,22 @@ fake_ctypes.windll = SimpleNamespace(kernel32=FakeKernel32(), user32=FakeUser32(
 sys.modules["ctypes"] = fake_ctypes
 sys.modules["ctypes.wintypes"] = fake_ctypes.wintypes
 
-os.name = "nt"
-os.getpid = lambda: 501
-os.getppid = lambda: 500
+# Do NOT mutate real os.name: CPython's pathlib.Path dispatches on the real
+# os.name, so setting os.name = "nt" on POSIX makes every Path(...) build a
+# WindowsPath that cannot be instantiated here. (Pinning pathlib.Path to
+# PosixPath does not help either: it breaks Path.__new__'s identity check,
+# which then returns an uninitialised WindowsPath.)
+# Instead install a fake 'os' module in sys.modules: code run via run_py()
+# imports *that* os, so its os.name checks see "nt", while pathlib keeps the
+# real os and Path stays PosixPath. The harness itself keeps the real os
+# object bound to its local 'os' name, so its own Path/tempfile use is unaffected.
+_real_os = os
+_fake_os = types.ModuleType("os")
+_fake_os.__dict__.update(_real_os.__dict__)
+_fake_os.name = "nt"
+_fake_os.getpid = lambda: 501
+_fake_os.getppid = lambda: 500
+sys.modules["os"] = _fake_os
 
 de_win = SimpleNamespace(is_valid=lambda: True)
 de_dsn = SimpleNamespace(lib_name="Win_lib", cell_name="Win_TB", view_name="schematic", selected_objects=[])

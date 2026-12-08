@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+
+// Windows ADS Python is `python`; Linux/macOS dev machines and CI only have `python3`.
+const PYTHON = process.platform === 'win32' ? 'python' : 'python3'
 import {
   AdsContextProvider,
   EDACTX_JSON_PREFIX,
@@ -184,7 +187,7 @@ print("FINAL_STATE:" + _j.dumps({
     "saved_calls": state["saved_calls"],
 }))
 `
-  const run = spawnSync('python', ['-c', py], { encoding: 'utf8' })
+  const run = spawnSync(PYTHON, ['-c', py], { encoding: 'utf8' })
   assert.equal(run.status, 0, `Python M7A test failed: ${run.stderr}`)
   const payload = extractPrefixedJson(run.stdout)
   const finalLine = run.stdout.split(/\r?\n/).find((l) => l.startsWith('FINAL_STATE:'))

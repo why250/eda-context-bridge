@@ -4,6 +4,12 @@ All notable changes to `eda-context-bridge` are documented here. Dates are YYYY-
 
 ## [Unreleased]
 
+### Added
+- **MIT LICENSE + minimal CI (`.github/workflows/ci.yml`):** Node 22 + Python 3.12, runs `npm test` and the Python probes (`python3 -m unittest discover -s probes/ads-context -p "test_*.py" -v`, with `jsonschema` installed for the schema-parity and probe tests).
+
+### Fixed
+- **Test portability on Linux/macOS (38 tests: 30 pass -> 38 pass):** test harnesses now spawn `python3` on non-Windows hosts via a shared `PYTHON` constant (`process.platform === 'win32' ? 'python' : 'python3'`, same convention as `tests/m7c-simulation.test.mjs`) in `tests/context-core.test.mjs`, `tests/m4-layout.test.mjs`, `tests/m5-approved-editing.test.mjs`, `tests/m6-dds.test.mjs`, `tests/m7a-hardening.test.mjs`, and `tests/m7b-provenance-metrics.test.mjs` (7 previously failing tests). The M6 DDS harness also simulates a host without `/proc` so the mocked DDS bridge is probed on Linux, where the real sibling-process check would otherwise correctly return False with no `hpeesofdds` process running. The Windows-path test in `tests/provider-ads.test.mjs` no longer mutates real `os.name` (which makes CPython's `pathlib.Path` build an uninstantiable `WindowsPath` on POSIX); it installs a fake `os` module in `sys.modules` so only the code under test sees `os.name == "nt"`, while `pathlib` keeps the real OS.
+
 ### Changed
 - **Consolidated Model-Visible Read Tool Surface (15 -> 12 tools, `src/dsh-eda-context/index.mjs`):**
   - Merged `ads_read_active_schematic` + `ads_read_schematic` into `ads_read_schematic` (omit `library`/`cell` for the active turn schematic, or pass both for another cellview), `ads_read_active_layout` + `ads_read_layout` into `ads_read_layout`, and `ads_read_active_dds` + `ads_read_dds` into `ads_read_dds` (omit `dds_name` for the active DDS display).
